@@ -26,9 +26,9 @@ if [[ -n "${RELEASE_TAG:-}" && "$RELEASE_TAG" != "v${package_version}" ]]; then
     exit 1
 fi
 
-cmake --build "$build_dir" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-2}"
+cmake --build "$build_dir" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-1}"
 if [[ "$build_testing" == ON ]]; then
-    QT_QPA_PLATFORM=offscreen ctest --test-dir "$build_dir" --output-on-failure --timeout 120
+    QT_QPA_PLATFORM=offscreen ctest --test-dir "$build_dir" --parallel 1 --output-on-failure --timeout 120
 fi
 
 staging_dir="$(mktemp -d)"

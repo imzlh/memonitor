@@ -1,5 +1,6 @@
 #include "memory_sampler.h"
 #include "monitor_policy.h"
+#include "snapshot_dump.h"
 
 #include <QDir>
 #include <QFile>
@@ -8,8 +9,10 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QTemporaryDir>
+#include <QTextStream>
 #include <QtTest/QtTest>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <fcntl.h>
@@ -51,15 +54,22 @@ class MemorySamplerTest final : public QObject {
 
 private slots:
     void parsesProcAndZram();
+    void refreshesSystemMemoryWithoutEnumeratingProcesses();
+    void readsTmpfsUsageFromMountInfo();
     void fallsBackToStatusMetrics();
     void fallsBackForMissingSwapPss();
     void preservesSwapPssWithoutPss();
+    void preservesCommandLineWhitespace_data();
+    void preservesCommandLineWhitespace();
+    void boundsOversizedCommandLine();
     void parsesMemoryByteCounts_data();
     void parsesMemoryByteCounts();
     void checksProcessIdentity_data();
     void checksProcessIdentity();
     void rejectsChangedProcessIdentity_data();
     void rejectsChangedProcessIdentity();
+    void skippedProcessesDoNotReserveSnapshotStorage_data();
+    void skippedProcessesDoNotReserveSnapshotStorage();
     void reportsIncompleteMemoryInfo();
     void reportsMissingDiagnostics();
     void parsesMemoryFree_data();
@@ -72,11 +82,23 @@ private slots:
     void parsesZramIoStatistics();
     void parsesZramMemoryStatistics_data();
     void parsesZramMemoryStatistics();
+    void parsesZramMemoryLimit_data();
+    void parsesZramMemoryLimit();
+    void parsesZramDiskSize_data();
+    void parsesZramDiskSize();
     void readsDiagnosticsWithoutMeminfo();
     void doesNotDoubleCountZramMemory();
     void appliesStrictWarningBoundary();
+    void appliesAbnormalGrowthBoundaries();
+    void checksProtectionTimeWindow();
+    void checksNewProcessSampleWindow();
+    void checksAbnormalProtectionEligibility();
+    void checksMemoryPressureTerminationBoundary();
     void appliesCustomWarningBoundaries_data();
     void appliesCustomWarningBoundaries();
+    void dumpSwapState_data();
+    void dumpSwapState();
+    void dumpMemoryDiskUsage();
     void commandLineInformationWorksWithoutDisplay();
     void dumpFailsWhenOutputCannotBeWritten();
 };
@@ -138,7 +160,12 @@ void MemorySamplerTest::parsesProcAndZram()
     writeFile(sysRoot + QStringLiteral("/zram0/mm_stat"), "8192 4096 5120 0 0 0 0 0 0\n");
     writeFile(sysRoot + QStringLiteral("/zram0/io_stat"), "23 7 0 0\n");
 
+    const auto collectionStartedAt = std::chrono::steady_clock::now();
     const memonitor::MemorySnapshot snapshot = memonitor::MemorySampler::collect(procRoot, sysRoot);
+    QVERIFY(snapshot.collectionStartedAt >= collectionStartedAt);
+    QVERIFY(snapshot.collectionStartedAt <= std::chrono::steady_clock::now());
+    QVERIFY(snapshot.collectionBootTimeTicks > 0);
+    QVERIFY(snapshot.collectionFinishedBootTimeTicks >= snapshot.collectionBootTimeTicks);
     QVERIFY(snapshot.memoryInfoReadable);
     QVERIFY(snapshot.memoryInfoComplete);
     QCOMPARE(snapshot.memoryTotalBytes, std::uint64_t(1000U * 1024U));
@@ -170,6 +197,7 @@ void MemorySamplerTest::parsesProcAndZram()
     QCOMPARE(snapshot.processes.at(1).userName, QStringLiteral("root"));
     QCOMPARE(snapshot.processes.at(1).userName, snapshot.processes.at(0).userName);
     QCOMPARE(snapshot.processes.at(1).startTimeTicks, std::uint64_t(4242U));
+    QCOMPARE(snapshot.processes.at(1).command, QStringLiteral("alpha --test"));
     QVERIFY(!snapshot.processes.at(0).approximate);
     QCOMPARE(snapshot.processes.at(2).pid, qint64(50));
     QCOMPARE(snapshot.processes.at(2).uid, std::numeric_limits<std::uint64_t>::max());
@@ -180,12 +208,185 @@ void MemorySamplerTest::parsesProcAndZram()
     QCOMPARE(zram.name, QStringLiteral("zram0"));
     QCOMPARE(zram.compressionAlgorithm, QStringLiteral("zstd"));
     QCOMPARE(zram.diskSizeBytes, std::uint64_t(1024U * 1024U));
+    QVERIFY(zram.diskSizeReadable);
     QCOMPARE(zram.originalDataBytes, std::uint64_t(8192U));
     QCOMPARE(zram.compressedDataBytes, std::uint64_t(4096U));
     QCOMPARE(zram.memoryUsedBytes, std::uint64_t(5120U));
     QVERIFY(zram.statisticsReadable);
+    QVERIFY(zram.memoryLimitReadable);
+    QCOMPARE(zram.memoryLimitBytes, std::uint64_t(0));
     QCOMPARE(zram.failedWrites, std::uint64_t(7));
     QVERIFY(zram.ioStatisticsReadable);
+}
+
+void MemorySamplerTest::refreshesSystemMemoryWithoutEnumeratingProcesses()
+{
+    QTemporaryDir temporaryDirectory;
+    QVERIFY(temporaryDirectory.isValid());
+    createProcRoot(temporaryDirectory,
+                   "MemTotal: 1000 kB\nMemAvailable: 40 kB\nMemFree: 20 kB\n"
+                   "SwapTotal: 2048 kB\nSwapFree: 512 kB\n");
+    const QString procRoot = temporaryDirectory.filePath(QStringLiteral("proc"));
+    writeFile(procRoot + QStringLiteral("/pressure/memory"),
+              "some avg10=30.00 avg60=4.00 avg300=1.00 total=1000\n"
+              "full avg10=2.00 avg60=1.00 avg300=0.50 total=100\n");
+    writeFile(procRoot + QStringLiteral("/vmstat"), "oom_kill 17\n");
+    const QString memoryDisk = temporaryDirectory.filePath(QStringLiteral("memory-disk"));
+    QVERIFY(QDir().mkpath(memoryDisk));
+    writeFile(procRoot + QStringLiteral("/self/mountinfo"),
+              QStringLiteral("42 1 0:38 / %1 rw,nosuid,nodev - tmpfs tmpfs rw,size=32m\n")
+                  .arg(QString(memoryDisk).replace(QLatin1Char(' '), QStringLiteral("\\040")))
+                  .toLocal8Bit());
+    writeFile(procRoot + QStringLiteral("/42/status"),
+              "Name: worker\nUid: 1000 1000 1000 1000\nVmRSS: 300 kB\n");
+    writeFile(procRoot + QStringLiteral("/42/stat"), processStat(42, "worker", 4242));
+    writeFile(procRoot + QStringLiteral("/42/smaps_rollup"), "Pss: 200 kB\n");
+
+    const auto snapshot = memonitor::MemorySampler::collectSystemMemory(procRoot);
+    QVERIFY(!snapshot.memoryDisksReadable);
+    QVERIFY(snapshot.memoryDisks.isEmpty());
+    QVERIFY(!snapshot.memoryDiskTmpPathReadable);
+    QVERIFY(snapshot.memoryInfoComplete);
+    QCOMPARE(snapshot.memoryAvailableBytes, std::uint64_t(40U * 1024U));
+    QVERIFY(snapshot.memoryPressureReadable);
+    QCOMPARE(snapshot.memoryPressureSomeAvg10, 30.0);
+    QVERIFY(snapshot.processes.isEmpty());
+    QCOMPARE(snapshot.processesSkipped, 0);
+    QVERIFY(snapshot.zramDevices.isEmpty());
+    QVERIFY(!snapshot.oomKillCountReadable);
+
+    const auto fullSnapshot = memonitor::MemorySampler::collect(
+        procRoot, temporaryDirectory.filePath(QStringLiteral("sys-block")));
+    QVERIFY(fullSnapshot.memoryDisksReadable);
+    QCOMPARE(fullSnapshot.memoryDisks.size(), 1);
+    QCOMPARE(fullSnapshot.memoryDisks.constFirst().mountPoint, memoryDisk);
+    QVERIFY(fullSnapshot.memoryDisks.constFirst().readable);
+
+    createProcRoot(temporaryDirectory,
+                   "MemTotal: 1000 kB\nMemAvailable: 600 kB\nMemFree: 200 kB\n"
+                   "SwapTotal: 2048 kB\nSwapFree: 1536 kB\n");
+    writeFile(procRoot + QStringLiteral("/pressure/memory"),
+              "some avg10=0.00 avg60=4.00 avg300=1.00 total=1000\n"
+              "full avg10=0.00 avg60=1.00 avg300=0.50 total=100\n");
+    const auto recovered = memonitor::MemorySampler::collectSystemMemory(procRoot);
+    QVERIFY(recovered.memoryInfoReadable && recovered.memoryInfoComplete);
+    QCOMPARE(recovered.memoryAvailableBytes, std::uint64_t(600U * 1024U));
+    QCOMPARE(recovered.memoryUsedBytes, std::uint64_t(400U * 1024U));
+    QVERIFY(recovered.memoryFreeReadable);
+    QCOMPARE(recovered.memoryFreeBytes, std::uint64_t(200U * 1024U));
+    QVERIFY(recovered.swapInfoComplete);
+    QCOMPARE(recovered.swapUsedBytes, std::uint64_t(512U * 1024U));
+    QVERIFY(recovered.memoryPressureReadable);
+    QCOMPARE(recovered.memoryPressureSomeAvg10, 0.0);
+    QCOMPARE(recovered.memoryPressureFullAvg10, 0.0);
+    QVERIFY(!recovered.memoryDisksReadable);
+    QVERIFY(recovered.memoryDisks.isEmpty());
+    QVERIFY(recovered.processes.isEmpty());
+    QCOMPARE(recovered.processesSkipped, 0);
+    QVERIFY(!recovered.oomKillCountReadable);
+}
+
+void MemorySamplerTest::readsTmpfsUsageFromMountInfo()
+{
+    QTemporaryDir temporaryDirectory;
+    QVERIFY(temporaryDirectory.isValid());
+
+    const QString tmpMount = temporaryDirectory.filePath(QStringLiteral("tmp with space"));
+    QVERIFY(QDir().mkpath(tmpMount));
+    const QString diskMount = temporaryDirectory.filePath(QStringLiteral("disk"));
+    QVERIFY(QDir().mkpath(diskMount));
+    const QString mountInfoPath = temporaryDirectory.filePath(QStringLiteral("mountinfo"));
+    writeFile(mountInfoPath,
+              QStringLiteral("42 1 0:38 / %1 rw,nosuid,nodev shared:1 - tmpfs tmpfs rw,size=32m\n"
+                             "43 1 8:1 / %2 rw,relatime - ext4 /dev/sda1 rw\n")
+                  .arg(QString(tmpMount).replace(QLatin1Char(' '), QStringLiteral("\\040")), diskMount)
+                  .toLocal8Bit());
+
+    const QVector<memonitor::MemoryDiskUsage> disks = memonitor::MemorySampler::collectMemoryDisks(mountInfoPath);
+    QCOMPARE(disks.size(), 1);
+    const memonitor::MemoryDiskUsage& tmp = disks.constFirst();
+    QCOMPARE(tmp.mountPoint, tmpMount);
+    QVERIFY(tmp.readable);
+    QVERIFY(tmp.totalBytes > 0);
+    QVERIFY(tmp.usedBytes <= tmp.totalBytes);
+    QVERIFY(tmp.availableBytes <= tmp.totalBytes);
+
+    const QString procRoot = temporaryDirectory.filePath(QStringLiteral("proc"));
+    writeFile(procRoot + QStringLiteral("/self/mountinfo"),
+              QStringLiteral("42 1 0:38 / %1 rw,nosuid,nodev shared:1 - tmpfs tmpfs rw,size=32m\n")
+                  .arg(QString(tmpMount).replace(QLatin1Char(' '), QStringLiteral("\\040")))
+                  .toLocal8Bit());
+    createProcRoot(temporaryDirectory, "MemTotal: 1000 kB\nMemAvailable: 500 kB\n");
+    const memonitor::MemorySnapshot snapshot = memonitor::MemorySampler::collect(
+        procRoot, temporaryDirectory.filePath(QStringLiteral("sys-block")));
+    QVERIFY(snapshot.memoryDisksReadable);
+    QCOMPARE(snapshot.memoryDisks.size(), 1);
+    QCOMPARE(snapshot.memoryDisks.constFirst().mountPoint, tmpMount);
+    QVERIFY(snapshot.memoryDisks.constFirst().tmpfs);
+    QVERIFY(snapshot.memoryDisks.constFirst().readable);
+
+    const QString layeredMountInfoPath = temporaryDirectory.filePath(QStringLiteral("layered-mountinfo"));
+    writeFile(layeredMountInfoPath,
+              "42 1 0:38 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw,size=32m\n"
+              "57 1 8:1 / /tmp rw,relatime - ext4 /dev/sda1 rw\n"
+              "58 1 0:39 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw,size=32m\n");
+    const QVector<memonitor::MemoryDiskUsage> layeredDisks =
+        memonitor::MemorySampler::collectMemoryDisks(layeredMountInfoPath);
+    QCOMPARE(layeredDisks.size(), 1);
+    QCOMPARE(layeredDisks.constFirst().mountPoint, QStringLiteral("/dev/shm"));
+
+    const QString pathRoot = temporaryDirectory.filePath(QStringLiteral("path-root"));
+    const QString pathTmp = pathRoot + QStringLiteral("/tmp");
+    QVERIFY(QDir().mkpath(pathTmp));
+    const QString pathMountInfoPath = temporaryDirectory.filePath(QStringLiteral("path-mountinfo"));
+    writeFile(pathMountInfoPath,
+              QStringLiteral("71 1 0:40 / %1 rw,nosuid,nodev - tmpfs tmpfs rw,size=64m\n"
+                             "72 1 8:2 / %2 rw,relatime - ext4 /dev/sdb1 rw\n")
+                  .arg(pathRoot,
+                       pathRoot + QStringLiteral("tmp-elsewhere"))
+                  .toLocal8Bit());
+    memonitor::MemoryDiskUsage inheritedTmp;
+    bool inheritedTmpMountReadable = false;
+    const QVector<memonitor::MemoryDiskUsage> inheritedDisks = memonitor::MemorySampler::collectMemoryDisks(
+        pathMountInfoPath, pathTmp, inheritedTmp, inheritedTmpMountReadable);
+    QVERIFY(inheritedTmpMountReadable);
+    QCOMPARE(inheritedTmp.mountPoint, QStringLiteral("/tmp"));
+    QCOMPARE(inheritedTmp.filesystemMountPoint, pathRoot);
+    QVERIFY(inheritedTmp.tmpfs);
+    QVERIFY(inheritedTmp.readable);
+    QVERIFY(inheritedTmp.totalBytes > 0);
+    QVERIFY(inheritedDisks.isEmpty());
+
+    const QString independentMountInfoPath = temporaryDirectory.filePath(QStringLiteral("independent-mountinfo"));
+    writeFile(independentMountInfoPath,
+              QStringLiteral("74 1 0:41 / %1 rw,nosuid,nodev - tmpfs tmpfs rw,size=64m\n"
+                             "75 1 0:42 / %2 rw,nosuid,nodev - tmpfs tmpfs rw,size=32m\n")
+                  .arg(pathTmp, QString(tmpMount).replace(QLatin1Char(' '), QStringLiteral("\\040")))
+                  .toLocal8Bit());
+    memonitor::MemoryDiskUsage independentTmp;
+    bool independentTmpMountReadable = false;
+    const QVector<memonitor::MemoryDiskUsage> independentDisks = memonitor::MemorySampler::collectMemoryDisks(
+        independentMountInfoPath, pathTmp, independentTmp, independentTmpMountReadable);
+    QVERIFY(independentTmpMountReadable);
+    QVERIFY(independentTmp.tmpfs && independentTmp.readable);
+    QCOMPARE(independentTmp.filesystemMountPoint, pathTmp);
+    QCOMPARE(independentDisks.size(), 1);
+    QCOMPARE(independentDisks.constFirst().mountPoint, tmpMount);
+    QVERIFY(independentDisks.constFirst().readable);
+
+    const QString coveredMountInfoPath = temporaryDirectory.filePath(QStringLiteral("covered-mountinfo"));
+    writeFile(coveredMountInfoPath,
+              QStringLiteral("71 1 0:40 / %1 rw,nosuid,nodev - tmpfs tmpfs rw,size=64m\n"
+                             "73 71 8:3 / %2 rw,relatime - ext4 /dev/sdc1 rw\n")
+                  .arg(pathRoot, pathTmp)
+                  .toLocal8Bit());
+    memonitor::MemoryDiskUsage coveredTmp;
+    bool coveredTmpMountReadable = false;
+    (void)memonitor::MemorySampler::collectMemoryDisks(coveredMountInfoPath, pathTmp, coveredTmp,
+                                                        coveredTmpMountReadable);
+    QVERIFY(coveredTmpMountReadable);
+    QVERIFY(!coveredTmp.tmpfs);
+    QCOMPARE(coveredTmp.filesystemMountPoint, pathTmp);
 }
 
 void MemorySamplerTest::fallsBackToStatusMetrics()
@@ -218,6 +419,7 @@ void MemorySamplerTest::fallsBackToStatusMetrics()
     QCOMPARE(process.ppid, qint64(-1));
     QCOMPARE(process.uid, std::numeric_limits<std::uint64_t>::max());
     QVERIFY(process.userName.isEmpty());
+    QCOMPARE(process.command, QStringLiteral("legacy"));
 }
 
 void MemorySamplerTest::fallsBackForMissingSwapPss()
@@ -275,6 +477,63 @@ void MemorySamplerTest::preservesSwapPssWithoutPss()
     QCOMPARE(process.pssBytes, std::uint64_t(600U * 1024U));
     QCOMPARE(process.swapBytes, std::uint64_t(80U * 1024U));
     QCOMPARE(process.swapPssBytes, std::uint64_t(25U * 1024U));
+}
+
+void MemorySamplerTest::preservesCommandLineWhitespace_data()
+{
+    QTest::addColumn<QByteArray>("commandLine");
+    QTest::addColumn<QString>("expectedCommand");
+    QTest::newRow("normal") << QByteArrayLiteral("alpha\0--test\0")
+                            << QStringLiteral("alpha --test");
+    QTest::newRow("argument-whitespace") << QByteArrayLiteral("alpha\0two  spaces\tand\nlines\0")
+                                         << QStringLiteral("alpha two  spaces\tand\nlines");
+    QTest::newRow("boundary-whitespace") << QByteArrayLiteral("  alpha\0\tvalue  \0")
+                                         << QStringLiteral("  alpha \tvalue  ");
+    QTest::newRow("empty-arguments") << QByteArrayLiteral("alpha\0\0value\0\0")
+                                     << QStringLiteral("alpha  value ");
+    QTest::newRow("literal-punctuation") << QByteArrayLiteral("alpha\0'$HOME'; %1 <literal>\0")
+                                         << QStringLiteral("alpha '$HOME'; %1 <literal>");
+    QTest::newRow("unterminated") << QByteArrayLiteral("alpha\0--test")
+                                  << QStringLiteral("alpha --test");
+    QTest::newRow("empty") << QByteArray("") << QStringLiteral("command-fixture");
+    QTest::newRow("nul-only") << QByteArray(1, '\0') << QStringLiteral("command-fixture");
+}
+
+void MemorySamplerTest::preservesCommandLineWhitespace()
+{
+    QFETCH(QByteArray, commandLine);
+    QFETCH(QString, expectedCommand);
+    QTemporaryDir temporaryDirectory;
+    QVERIFY(temporaryDirectory.isValid());
+    createProcRoot(temporaryDirectory, "MemTotal: 4096 kB\nMemAvailable: 1024 kB\n");
+    const QString procRoot = temporaryDirectory.filePath(QStringLiteral("proc"));
+    writeFile(procRoot + QStringLiteral("/42/stat"), processStat(42, "command-fixture", 4200));
+    writeFile(procRoot + QStringLiteral("/42/status"), "Name: command-fixture\nVmRSS: 2 kB\n");
+    writeFile(procRoot + QStringLiteral("/42/cmdline"), commandLine);
+
+    const auto snapshot = memonitor::MemorySampler::collect(
+        procRoot, temporaryDirectory.filePath(QStringLiteral("sys/block")));
+    QCOMPARE(snapshot.processes.size(), 1);
+    QCOMPARE(snapshot.processes.constFirst().command, expectedCommand);
+}
+
+void MemorySamplerTest::boundsOversizedCommandLine()
+{
+    QTemporaryDir temporaryDirectory;
+    QVERIFY(temporaryDirectory.isValid());
+    createProcRoot(temporaryDirectory, QByteArrayLiteral("MemTotal: 4096 kB\nMemAvailable: 1024 kB\n"));
+    const QString procRoot = temporaryDirectory.filePath(QStringLiteral("proc"));
+    writeFile(procRoot + QStringLiteral("/42/stat"), processStat(42, "command-fixture", 4200));
+    writeFile(procRoot + QStringLiteral("/42/status"), QByteArrayLiteral("Name: command-fixture\nVmRSS: 2 kB\n"));
+    writeFile(procRoot + QStringLiteral("/42/cmdline"), QByteArray(8192, 'x'));
+
+    const auto snapshot = memonitor::MemorySampler::collect(
+        procRoot, temporaryDirectory.filePath(QStringLiteral("sys/block")));
+    QCOMPARE(snapshot.processes.size(), 1);
+    const memonitor::ProcessMemory& process = snapshot.processes.constFirst();
+    QVERIFY(process.commandTruncated);
+    QVERIFY(process.command.size() <= 4096 + QStringLiteral(" … [命令行已截断]").size());
+    QVERIFY(process.command.endsWith(QStringLiteral(" … [命令行已截断]")));
 }
 
 void MemorySamplerTest::parsesMemoryByteCounts_data()
@@ -432,6 +691,44 @@ void MemorySamplerTest::rejectsChangedProcessIdentity()
     QCOMPARE(snapshot.processesSkipped, 1);
 }
 
+void MemorySamplerTest::skippedProcessesDoNotReserveSnapshotStorage_data()
+{
+    QTest::addColumn<int>("readableProcesses");
+    QTest::newRow("all-skipped") << 0;
+    QTest::newRow("mostly-skipped") << 3;
+}
+
+void MemorySamplerTest::skippedProcessesDoNotReserveSnapshotStorage()
+{
+    QFETCH(int, readableProcesses);
+    QTemporaryDir temporaryDirectory;
+    QVERIFY(temporaryDirectory.isValid());
+    createProcRoot(temporaryDirectory, "MemTotal: 4096 kB\nMemAvailable: 1024 kB\n");
+    const QString procRoot = temporaryDirectory.filePath(QStringLiteral("proc"));
+    constexpr int processDirectoryCount = 128;
+    for (int index = 0; index < processDirectoryCount; ++index) {
+        const qint64 pid = 1000 + index;
+        const QString processRoot = procRoot + QLatin1Char('/') + QString::number(pid);
+        QVERIFY(QDir().mkpath(processRoot));
+        if (index < readableProcesses) {
+            writeFile(processRoot + QStringLiteral("/stat"), processStat(pid, "worker", 4200));
+            writeFile(processRoot + QStringLiteral("/status"), "Name: worker\nVmRSS: 2 kB\n");
+            writeFile(processRoot + QStringLiteral("/smaps_rollup"), "Pss: 1 kB\nSwapPss: 0 kB\n");
+        }
+    }
+
+    const auto snapshot = memonitor::MemorySampler::collect(
+        procRoot, temporaryDirectory.filePath(QStringLiteral("sys/block")));
+    QCOMPARE(snapshot.processes.size(), readableProcesses);
+    QCOMPARE(snapshot.processesSkipped, processDirectoryCount - readableProcesses);
+    if (readableProcesses == 0) {
+        QCOMPARE(snapshot.processes.capacity(), qsizetype(0));
+    } else {
+        QVERIFY2(snapshot.processes.capacity() <= std::max(qsizetype(8), snapshot.processes.size() * 2),
+                 "Skipped process directories must not reserve storage in the returned snapshot.");
+    }
+}
+
 void MemorySamplerTest::reportsIncompleteMemoryInfo()
 {
     QTemporaryDir temporaryDirectory;
@@ -472,6 +769,8 @@ void MemorySamplerTest::reportsMissingDiagnostics()
     QCOMPARE(snapshot.zramDevices.size(), 1);
     QVERIFY(snapshot.zramDevices.constFirst().statisticsReadable);
     QVERIFY(!snapshot.zramDevices.constFirst().ioStatisticsReadable);
+    QVERIFY(!snapshot.zramDevices.constFirst().diskSizeReadable);
+    QCOMPARE(snapshot.zramDevices.constFirst().diskSizeBytes, std::uint64_t(0));
     QCOMPARE(snapshot.zramDevices.constFirst().failedWrites, std::uint64_t(0));
 }
 
@@ -721,6 +1020,82 @@ void MemorySamplerTest::parsesZramMemoryStatistics()
     QCOMPARE(snapshot.zramDevices.constFirst().memoryUsedBytes, static_cast<std::uint64_t>(memoryUsed));
 }
 
+void MemorySamplerTest::parsesZramMemoryLimit_data()
+{
+    QTest::addColumn<QByteArray>("mmStat");
+    QTest::addColumn<bool>("readable");
+    QTest::addColumn<qulonglong>("memoryLimit");
+
+    QTest::newRow("zero") << QByteArray("8192 4096 5120 0\n") << true << qulonglong(0);
+    QTest::newRow("above-32-bit") << QByteArray("8192 4096 5120 6442450944\n")
+                                 << true << qulonglong(6442450944ULL);
+    QTest::newRow("maximum") << QByteArray("8192 4096 5120 18446744073709551615\n")
+                             << true << std::numeric_limits<qulonglong>::max();
+    QTest::newRow("independent-metrics") << QByteArray("broken 4096 5120 8192\n")
+                                         << true << qulonglong(8192);
+    QTest::newRow("missing") << QByteArray("8192 4096 5120\n") << false << qulonglong(0);
+    QTest::newRow("invalid") << QByteArray("8192 4096 5120 broken\n") << false << qulonglong(0);
+    QTest::newRow("signed") << QByteArray("8192 4096 5120 +8192\n") << false << qulonglong(0);
+    QTest::newRow("negative") << QByteArray("8192 4096 5120 -1\n") << false << qulonglong(0);
+    QTest::newRow("overflow") << QByteArray("8192 4096 5120 18446744073709551616\n")
+                              << false << qulonglong(0);
+}
+
+void MemorySamplerTest::parsesZramMemoryLimit()
+{
+    QFETCH(QByteArray, mmStat);
+    QFETCH(bool, readable);
+    QFETCH(qulonglong, memoryLimit);
+    QTemporaryDir temporaryDirectory;
+    QVERIFY(temporaryDirectory.isValid());
+    createProcRoot(temporaryDirectory, "MemTotal: 4096 kB\nMemAvailable: 1024 kB\n");
+    const QString sysRoot = temporaryDirectory.filePath(QStringLiteral("sys/block"));
+    writeFile(sysRoot + QStringLiteral("/zram0/mm_stat"), mmStat);
+    const auto snapshot = memonitor::MemorySampler::collect(
+        temporaryDirectory.filePath(QStringLiteral("proc")), sysRoot);
+    QCOMPARE(snapshot.zramDevices.size(), 1);
+    const auto& device = snapshot.zramDevices.constFirst();
+    QCOMPARE(device.memoryLimitReadable, readable);
+    QCOMPARE(device.memoryLimitBytes, static_cast<std::uint64_t>(memoryLimit));
+}
+
+void MemorySamplerTest::parsesZramDiskSize_data()
+{
+    QTest::addColumn<QByteArray>("diskSize");
+    QTest::addColumn<bool>("readable");
+    QTest::addColumn<qulonglong>("expectedSize");
+
+    QTest::newRow("zero") << QByteArray("0\n") << true << qulonglong(0);
+    QTest::newRow("above-32-bit") << QByteArray("34359738368\n") << true << qulonglong(34359738368ULL);
+    QTest::newRow("maximum") << QByteArray("18446744073709551615\n")
+                             << true << std::numeric_limits<qulonglong>::max();
+    QTest::newRow("empty") << QByteArray() << false << qulonglong(0);
+    QTest::newRow("invalid") << QByteArray("broken\n") << false << qulonglong(0);
+    QTest::newRow("signed") << QByteArray("+8192\n") << false << qulonglong(0);
+    QTest::newRow("negative") << QByteArray("-1\n") << false << qulonglong(0);
+    QTest::newRow("overflow") << QByteArray("18446744073709551616\n") << false << qulonglong(0);
+}
+
+void MemorySamplerTest::parsesZramDiskSize()
+{
+    QFETCH(QByteArray, diskSize);
+    QFETCH(bool, readable);
+    QFETCH(qulonglong, expectedSize);
+    QTemporaryDir temporaryDirectory;
+    QVERIFY(temporaryDirectory.isValid());
+    createProcRoot(temporaryDirectory, "MemTotal: 4096 kB\nMemAvailable: 1024 kB\n");
+    const QString sysRoot = temporaryDirectory.filePath(QStringLiteral("sys/block"));
+    writeFile(sysRoot + QStringLiteral("/zram0/disksize"), diskSize);
+    writeFile(sysRoot + QStringLiteral("/zram0/mm_stat"), "8192 4096 5120 0\n");
+    const auto snapshot = memonitor::MemorySampler::collect(
+        temporaryDirectory.filePath(QStringLiteral("proc")), sysRoot);
+    QCOMPARE(snapshot.zramDevices.size(), 1);
+    const auto& device = snapshot.zramDevices.constFirst();
+    QCOMPARE(device.diskSizeReadable, readable);
+    QCOMPARE(device.diskSizeBytes, static_cast<std::uint64_t>(expectedSize));
+    QVERIFY(device.statisticsReadable);
+}
+
 void MemorySamplerTest::doesNotDoubleCountZramMemory()
 {
     QTemporaryDir temporaryDirectory;
@@ -759,6 +1134,92 @@ void MemorySamplerTest::appliesStrictWarningBoundary()
     QVERIFY(memonitor::exceedsWarningThreshold(301U, 1000U));
     QVERIFY(memonitor::exceedsWarningThreshold(std::numeric_limits<std::uint64_t>::max(),
                                                std::numeric_limits<std::uint64_t>::max()));
+}
+
+void MemorySamplerTest::appliesAbnormalGrowthBoundaries()
+{
+    QVERIFY(!memonitor::exceedsAbnormalGrowthThreshold(0, 99, 1000, 10));
+    QVERIFY(memonitor::exceedsAbnormalGrowthThreshold(100, 200, 1000, 10));
+    QVERIFY(memonitor::exceedsAbnormalGrowthThreshold(100, 201, 1000, 10));
+    QVERIFY(!memonitor::exceedsAbnormalGrowthThreshold(100, 199, 1000, 10));
+    QVERIFY(!memonitor::exceedsAbnormalGrowthThreshold(200, 100, 1000, 10));
+    QVERIFY(!memonitor::exceedsAbnormalGrowthThreshold(0, 100, 0, 10));
+    QVERIFY(!memonitor::exceedsAbnormalGrowthThreshold(0, 100, 1000, 0));
+    QVERIFY(!memonitor::exceedsAbnormalGrowthThreshold(0, 1000, 1000, 101));
+    QVERIFY(!memonitor::exceedsAbnormalGrowthThreshold(0, 33, 101, 33));
+    QVERIFY(memonitor::exceedsAbnormalGrowthThreshold(0, 34, 101, 33));
+}
+
+void MemorySamplerTest::checksProtectionTimeWindow()
+{
+    using memonitor::withinProtectionWindow;
+    using memonitor::withinBootTimeWindow;
+    const auto now = std::chrono::steady_clock::time_point(std::chrono::seconds(10));
+    const auto maximumAge = std::chrono::milliseconds(3000);
+    QVERIFY(withinProtectionWindow(now, now, maximumAge));
+    QVERIFY(withinProtectionWindow(now - std::chrono::milliseconds(2999), now, maximumAge));
+    QVERIFY(withinProtectionWindow(now - maximumAge, now, maximumAge));
+    QVERIFY(!withinProtectionWindow(now - maximumAge - std::chrono::nanoseconds(1), now, maximumAge));
+    QVERIFY(!withinProtectionWindow(now - std::chrono::milliseconds(3100), now, maximumAge));
+    QVERIFY(!withinProtectionWindow({}, now, maximumAge));
+    QVERIFY(!withinProtectionWindow(now + std::chrono::nanoseconds(1), now, maximumAge));
+    QVERIFY(!withinProtectionWindow(now, now, std::chrono::milliseconds(-1)));
+    QVERIFY(withinBootTimeWindow(100, 100, 300));
+    QVERIFY(withinBootTimeWindow(100, 400, 300));
+    QVERIFY(!withinBootTimeWindow(100, 401, 300));
+    QVERIFY(!withinBootTimeWindow(401, 400, 300));
+    QVERIFY(!withinBootTimeWindow(0, 100, 300));
+}
+
+void MemorySamplerTest::checksNewProcessSampleWindow()
+{
+    using memonitor::processStartedBetweenSamples;
+    QVERIFY(processStartedBetweenSamples(101, 100, 200, 210));
+    QVERIFY(processStartedBetweenSamples(200, 100, 200, 200));
+    QVERIFY(processStartedBetweenSamples(205, 100, 200, 210));
+    QVERIFY(processStartedBetweenSamples(210, 100, 200, 210));
+    QVERIFY(!processStartedBetweenSamples(100, 100, 200, 210));
+    QVERIFY(!processStartedBetweenSamples(99, 100, 200, 210));
+    QVERIFY(!processStartedBetweenSamples(211, 100, 200, 210));
+    QVERIFY(!processStartedBetweenSamples(1, 0, 200, 210));
+    QVERIFY(!processStartedBetweenSamples(101, 200, 100, 210));
+    QVERIFY(!processStartedBetweenSamples(101, 100, 100, 210));
+    QVERIFY(!processStartedBetweenSamples(101, 100, 200, 0));
+    QVERIFY(!processStartedBetweenSamples(101, 100, 200, 199));
+    QVERIFY(!processStartedBetweenSamples(0, 100, 200, 210));
+    const auto maximumTicks = std::numeric_limits<std::uint64_t>::max();
+    QVERIFY(processStartedBetweenSamples(maximumTicks, maximumTicks - 1, maximumTicks, maximumTicks));
+}
+
+void MemorySamplerTest::checksAbnormalProtectionEligibility()
+{
+    using memonitor::eligibleForAbnormalGrowthProtection;
+    QVERIFY(eligibleForAbnormalGrowthProtection(100, 1, 1000, 1000, 10, true));
+    QVERIFY(!eligibleForAbnormalGrowthProtection(100, 1, 1000, 0, 10, true));
+    QVERIFY(!eligibleForAbnormalGrowthProtection(100, 1, 0, 0, 10, true));
+    QVERIFY(!eligibleForAbnormalGrowthProtection(100, 1, std::numeric_limits<std::uint64_t>::max(), 1000, 10, true));
+    QVERIFY(!eligibleForAbnormalGrowthProtection(1, 1, 1000, 1000, 10, true));
+    QVERIFY(!eligibleForAbnormalGrowthProtection(100, 1, 1000, 1000, 0, true));
+    QVERIFY(!eligibleForAbnormalGrowthProtection(100, 1, 1000, 1000, 10, false));
+    QVERIFY(!eligibleForAbnormalGrowthProtection(100, 1, 2000, 1000, 10, true));
+}
+
+void MemorySamplerTest::checksMemoryPressureTerminationBoundary()
+{
+    using memonitor::memoryPressureWarrantsTermination;
+    QVERIFY(memoryPressureWarrantsTermination(9, 100, false, 0.0, 0.0));
+    QVERIFY(!memoryPressureWarrantsTermination(10, 100, false, 0.0, 0.0));
+    QVERIFY(memoryPressureWarrantsTermination(50, 100, true, 25.0, 0.0));
+    QVERIFY(memoryPressureWarrantsTermination(50, 100, true, 0.0, 1.0));
+    QVERIFY(!memoryPressureWarrantsTermination(50, 100, true, 24.9, 0.9));
+    QVERIFY(!memoryPressureWarrantsTermination(50, 100, true,
+                                               std::numeric_limits<double>::infinity(), 0.0));
+    QVERIFY(!memoryPressureWarrantsTermination(50, 100, true, -1.0, 1.0));
+    QVERIFY(!memoryPressureWarrantsTermination(0, 0, true, 100.0, 100.0));
+    QVERIFY(!memoryPressureWarrantsTermination(101, 100, true, 100.0, 100.0));
+    QVERIFY(!memoryPressureWarrantsTermination(50, 100, true,
+                                               std::numeric_limits<double>::quiet_NaN(), 1.0));
+    QVERIFY(!memoryPressureWarrantsTermination(50, 100, false, 100.0, 100.0));
 }
 
 void MemorySamplerTest::appliesCustomWarningBoundaries_data()
@@ -806,6 +1267,92 @@ void MemorySamplerTest::appliesCustomWarningBoundaries()
     QVERIFY(!memonitor::belowAvailableThreshold(0, 0, percent));
 }
 
+void MemorySamplerTest::dumpSwapState_data()
+{
+    QTest::addColumn<bool>("complete");
+    QTest::addColumn<qulonglong>("used");
+    QTest::addColumn<qulonglong>("total");
+    QTest::addColumn<qulonglong>("free");
+    QTest::addColumn<QString>("expected");
+
+    QTest::newRow("disabled") << true << qulonglong(0) << qulonglong(0) << qulonglong(0)
+                              << QStringLiteral("Swap:   not enabled");
+    QTest::newRow("unreadable-zero") << false << qulonglong(0) << qulonglong(0) << qulonglong(0)
+                                     << QStringLiteral("Swap:   unavailable / unavailable (free unavailable)");
+    QTest::newRow("unreadable-stale-values") << false << qulonglong(1024) << qulonglong(2048) << qulonglong(1024)
+                                             << QStringLiteral("Swap:   unavailable / unavailable (free unavailable)");
+    QTest::newRow("unused") << true << qulonglong(0) << qulonglong(2048) << qulonglong(2048)
+                            << QStringLiteral("Swap:   0 B / 2.00 KiB (free 2.00 KiB)");
+    QTest::newRow("partially-used") << true << qulonglong(1024) << qulonglong(2048) << qulonglong(1024)
+                                    << QStringLiteral("Swap:   1.00 KiB / 2.00 KiB (free 1.00 KiB)");
+    QTest::newRow("exhausted") << true << qulonglong(2048) << qulonglong(2048) << qulonglong(0)
+                               << QStringLiteral("Swap:   2.00 KiB / 2.00 KiB (free 0 B)");
+}
+
+void MemorySamplerTest::dumpSwapState()
+{
+    QFETCH(bool, complete);
+    QFETCH(qulonglong, used);
+    QFETCH(qulonglong, total);
+    QFETCH(qulonglong, free);
+    QFETCH(QString, expected);
+
+    memonitor::MemorySnapshot snapshot;
+    snapshot.swapInfoComplete = complete;
+    snapshot.swapUsedBytes = static_cast<std::uint64_t>(used);
+    snapshot.swapTotalBytes = static_cast<std::uint64_t>(total);
+    snapshot.swapFreeBytes = static_cast<std::uint64_t>(free);
+    QString output;
+    QTextStream out(&output);
+    QVERIFY(memonitor::writeSnapshot(out, snapshot));
+    QCOMPARE(output.section(QLatin1Char('\n'), 1, 1), expected);
+}
+
+void MemorySamplerTest::dumpMemoryDiskUsage()
+{
+    constexpr std::uint64_t kMiB = 1024U * 1024U;
+    memonitor::MemorySnapshot snapshot;
+    snapshot.memoryDisksReadable = true;
+    snapshot.memoryDiskTmpPathReadable = true;
+    auto& tmpUsage = snapshot.tmpPathUsage;
+    tmpUsage.mountPoint = QStringLiteral("/tmp");
+    tmpUsage.filesystemMountPoint = QStringLiteral("/tmp");
+    tmpUsage.totalBytes = 100 * kMiB;
+    tmpUsage.usedBytes = 25 * kMiB;
+    tmpUsage.availableBytes = 75 * kMiB;
+    tmpUsage.tmpfs = true;
+    tmpUsage.readable = true;
+    memonitor::MemoryDiskUsage sharedMemory = tmpUsage;
+    sharedMemory.mountPoint = QStringLiteral("/dev/shm");
+    sharedMemory.filesystemMountPoint = sharedMemory.mountPoint;
+    snapshot.memoryDisks = {tmpUsage, sharedMemory};
+
+    QString output;
+    {
+        QTextStream out(&output);
+        QVERIFY(memonitor::writeSnapshot(out, snapshot));
+    }
+    QCOMPARE(output.section(QLatin1Char('\n'), 2, 2),
+             QStringLiteral("Memory disk /tmp: 25.0% used, 25.0 MiB / 100 MiB (available 75.0 MiB)"));
+    QVERIFY(output.contains(QStringLiteral("tmpfs /dev/shm: 25.0% used, 25.0 MiB / 100 MiB (available 75.0 MiB)\n")));
+    QVERIFY(!output.contains(QStringLiteral("\ntmpfs /tmp:")));
+
+    tmpUsage.filesystemMountPoint = QStringLiteral("/");
+    memonitor::MemoryDiskUsage parentUsage = tmpUsage;
+    parentUsage.mountPoint = QStringLiteral("/");
+    snapshot.memoryDisks = {parentUsage, sharedMemory};
+    output.clear();
+    {
+        QTextStream out(&output);
+        QVERIFY(memonitor::writeSnapshot(out, snapshot));
+    }
+    QCOMPARE(output.section(QLatin1Char('\n'), 2, 2),
+             QStringLiteral("Memory disk /tmp: 25.0% used, 25.0 MiB / 100 MiB (available 75.0 MiB)"
+                            " [filesystem mounted at /; entire filesystem usage]"));
+    QVERIFY(!output.contains(QStringLiteral("\ntmpfs /:")));
+    QVERIFY(output.contains(QStringLiteral("\ntmpfs /dev/shm:")));
+}
+
 void MemorySamplerTest::commandLineInformationWorksWithoutDisplay()
 {
     const QString executable = QCoreApplication::applicationDirPath() + QStringLiteral("/memonitor");
@@ -831,6 +1378,15 @@ void MemorySamplerTest::commandLineInformationWorksWithoutDisplay()
         }
         QVERIFY2(process.readAllStandardError().isEmpty(), "CLI information must not initialize a GUI platform");
     }
+    QProcess dumpProcess;
+    dumpProcess.setProcessEnvironment(environment);
+    dumpProcess.start(executable, {QStringLiteral("--dump")});
+    QVERIFY(dumpProcess.waitForFinished(15000));
+    QCOMPARE(dumpProcess.exitStatus(), QProcess::NormalExit);
+    QCOMPARE(dumpProcess.exitCode(), EXIT_SUCCESS);
+    const QByteArray dumpOutput = dumpProcess.readAllStandardOutput();
+    QVERIFY(dumpOutput.contains("/tmp:") || dumpOutput.contains("tmpfs /tmp:"));
+    QVERIFY2(dumpProcess.readAllStandardError().isEmpty(), "--dump must not initialize a GUI platform");
 }
 
 void MemorySamplerTest::dumpFailsWhenOutputCannotBeWritten()

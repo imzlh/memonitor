@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(memonitor VERSION 0.1.0 LANGUAGES CXX)
+project(memonitor VERSION 0.2.0 LANGUAGES CXX)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "MemMonitor requires Linux /proc and /sys interfaces.")
@@ -17,19 +17,28 @@ find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Concurrent DBus)
 
 qt_add_executable(memonitor
     src/main.cpp
+    src/snapshot_dump.cpp
+    src/snapshot_dump.h
     src/memory_sampler.cpp
     src/memory_sampler.h
     src/monitor_policy.h
     src/main_window.cpp
     src/main_window.h
+    src/dialog_button_box.h
     src/window_chrome.cpp
     src/window_chrome.h
     src/application_icon_resolver.cpp
     src/application_icon_resolver.h
     src/memory_pie_chart.cpp
     src/memory_pie_chart.h
+    src/memory_history_chart.cpp
+    src/memory_history_chart.h
+    src/process_details_dialog.cpp
+    src/process_details_dialog.h
     src/window_tracker.cpp
     src/window_tracker.h
+    src/window_list_parser.cpp
+    src/window_list_parser.h
 )
 
 target_compile_options(memonitor PRIVATE
@@ -54,6 +63,8 @@ if(BUILD_TESTING)
 
     qt_add_executable(memonitor_tests
         tests/memory_sampler_test.cpp
+        src/snapshot_dump.cpp
+        src/snapshot_dump.h
         src/memory_sampler.cpp
         src/memory_sampler.h
         src/monitor_policy.h
@@ -72,21 +83,36 @@ if(BUILD_TESTING)
     add_test(NAME memonitor.cli_dump COMMAND memonitor --dump)
     set_tests_properties(memonitor.cli_dump PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=memonitor-invalid-platform"
+        PASS_REGULAR_EXPRESSION "Memory disk /tmp:"
         TIMEOUT 30
     )
 
     qt_add_executable(memonitor_gui_tests
         tests/gui_smoke_test.cpp
+        tests/gui_smoke_test.h
+        tests/gui_test_support.h
+        tests/gui_memory_test.cpp
+        tests/gui_history_search_test.cpp
+        tests/gui_details_actions_test.cpp
+        tests/gui_zram_warnings_test.cpp
+        tests/gui_process_refresh_test.cpp
         src/main_window.cpp
         src/main_window.h
+        src/dialog_button_box.h
         src/window_chrome.cpp
         src/window_chrome.h
         src/application_icon_resolver.cpp
         src/application_icon_resolver.h
         src/memory_pie_chart.cpp
         src/memory_pie_chart.h
+        src/memory_history_chart.cpp
+        src/memory_history_chart.h
+        src/process_details_dialog.cpp
+        src/process_details_dialog.h
         src/window_tracker.cpp
         src/window_tracker.h
+        src/window_list_parser.cpp
+        src/window_list_parser.h
         src/memory_sampler.cpp
         src/memory_sampler.h
         src/monitor_policy.h
@@ -108,12 +134,38 @@ if(BUILD_TESTING)
     add_test(NAME memonitor.gui_smoke COMMAND memonitor_gui_tests)
     set_tests_properties(memonitor.gui_smoke PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+        TIMEOUT 900
     )
     find_program(DBUS_RUN_SESSION_EXECUTABLE dbus-run-session)
     if(DBUS_RUN_SESSION_EXECUTABLE)
+        qt_add_executable(memonitor_window_tracker_tests
+            tests/window_tracker_test.cpp
+            src/window_tracker.cpp
+            src/window_tracker.h
+            src/window_list_parser.cpp
+            src/window_list_parser.h
+        )
+        target_compile_options(memonitor_window_tracker_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Wconversion
+            -Wsign-conversion
+        )
+        target_include_directories(memonitor_window_tracker_tests PRIVATE src)
+        target_link_libraries(memonitor_window_tracker_tests PRIVATE Qt6::DBus Qt6::Test)
+        add_test(NAME memonitor.window_tracker
+            COMMAND ${DBUS_RUN_SESSION_EXECUTABLE} -- $<TARGET_FILE:memonitor_window_tracker_tests>
+        )
+        set_tests_properties(memonitor.window_tracker PROPERTIES
+            ENVIRONMENT "MEMONITOR_TEST_WINDOW_TRACKER_BUS=1"
+            TIMEOUT 30
+        )
         add_test(NAME memonitor.notifications
             COMMAND ${DBUS_RUN_SESSION_EXECUTABLE} -- $<TARGET_FILE:memonitor_gui_tests>
+                warningNotificationsSkipIntrospection
                 warningNotificationsUsePlainTextAndRearm
+                warningNotificationsRetryAfterTemporaryDeliveryFailure
         )
         set_tests_properties(memonitor.notifications PROPERTIES
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MEMONITOR_TEST_NOTIFICATION_BUS=1"

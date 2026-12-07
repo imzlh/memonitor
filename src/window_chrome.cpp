@@ -89,14 +89,69 @@ private:
     QColor color_;
 };
 
+class SamplingIconEngine final : public QIconEngine {
+public:
+    SamplingIconEngine(bool paused, const QPalette& palette)
+        : paused_(paused)
+        , foreground_(palette.color(QPalette::ButtonText))
+        , disabledForeground_(palette.color(QPalette::Disabled, QPalette::ButtonText))
+    {
+    }
+
+    QIconEngine* clone() const override { return new SamplingIconEngine(*this); }
+
+    void paint(QPainter* painter, const QRect& rectangle, QIcon::Mode mode, QIcon::State) override
+    {
+        painter->save();
+        painter->translate(rectangle.topLeft());
+        painter->scale(rectangle.width() / 16.0, rectangle.height() / 16.0);
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(mode == QIcon::Disabled ? disabledForeground_ : foreground_);
+        if (paused_) {
+            painter->setRenderHint(QPainter::Antialiasing);
+            QPainterPath triangle;
+            triangle.moveTo(5.0, 3.0);
+            triangle.lineTo(12.0, 8.0);
+            triangle.lineTo(5.0, 13.0);
+            triangle.closeSubpath();
+            painter->drawPath(triangle);
+        } else {
+            painter->drawRect(QRectF(4.0, 3.0, 3.0, 10.0));
+            painter->drawRect(QRectF(9.0, 3.0, 3.0, 10.0));
+        }
+        painter->restore();
+    }
+
+    QPixmap pixmap(const QSize& size, QIcon::Mode mode, QIcon::State state) override
+    {
+        QPixmap result(size);
+        result.fill(Qt::transparent);
+        QPainter painter(&result);
+        paint(&painter, QRect(QPoint(), size), mode, state);
+        return result;
+    }
+
+private:
+    bool paused_;
+    QColor foreground_;
+    QColor disabledForeground_;
+};
+
 } // namespace
+
+QIcon makeSamplingControlIcon(bool paused, const QPalette& palette)
+{
+    return QIcon(new SamplingIconEngine(paused, palette));
+}
 
 WindowCaptionButton::WindowCaptionButton(Action action, QWidget* parent)
     : QToolButton(parent), action_(action)
 {
     setAutoRaise(true);
     setAttribute(Qt::WA_Hover);
-    setFixedSize(46, 40);
+    setFixedWidth(46);
+    setMinimumHeight(40);
+    setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
     setIconSize(QSize(16, 16));
     updateIcon();
 }

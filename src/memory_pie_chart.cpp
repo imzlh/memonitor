@@ -1,17 +1,35 @@
 #include "memory_pie_chart.h"
 
+#include <QEvent>
+#include <QFocusEvent>
 #include <QFontMetrics>
+#include <QHideEvent>
+#include <QKeyEvent>
 #include <QMouseEvent>
+#include <QMoveEvent>
 #include <QPainter>
 #include <QPalette>
 #include <QPaintEvent>
+#include <QResizeEvent>
+#include <QStyle>
+#include <QStyleOptionFocusRect>
 #include <QToolTip>
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace memonitor {
 namespace {
+
+constexpr qreal kPhysicalRingInnerInset = 0.11;
+constexpr qreal kLogicalRingOuterInset = 0.16;
+constexpr qreal kLogicalRingInnerInset = 0.21;
+constexpr qreal kPhysicalRingInnerRadius = 1.0 - 2.0 * kPhysicalRingInnerInset;
+constexpr qreal kLogicalRingOuterRadius = 1.0 - 2.0 * kLogicalRingOuterInset;
+constexpr qreal kLogicalRingInnerRadius = 1.0 - 2.0 * kLogicalRingInnerInset;
+constexpr qreal kMinimumChartDiameter = 144.0;
+constexpr qreal kMaximumChartDiameter = 210.0;
 
 QString formatBytes(std::uint64_t bytes)
 {
@@ -44,9 +62,52 @@ MemoryPieChart::MemoryPieChart(QWidget* parent)
 {
     setMouseTracking(true);
     setAttribute(Qt::WA_Hover, true);
-    setMinimumSize(minimumSizeHint());
+    setFocusPolicy(Qt::StrongFocus);
+    setMinimumSize(280, heightForWidth(280));
+    QSizePolicy policy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    policy.setHeightForWidth(true);
+    setSizePolicy(policy);
     setAccessibleName(QStringLiteral("整体内存分布"));
-    setAccessibleDescription(QStringLiteral("外圈显示物理 RAM 分布，内圈显示 zram 压缩前数据占设备容量的比例，两圈分别计算。"));
+    bindAncestorFilters();
+    updateTooltip();
+}
+
+bool MemoryPieChart::event(QEvent* event)
+{
+    const bool parentChanged = event->type() == QEvent::ParentChange;
+    const bool handled = QWidget::event(event);
+    if (parentChanged) {
+        bindAncestorFilters();
+        updateHoverFromPointer(true);
+    }
+    return handled;
+}
+
+bool MemoryPieChart::eventFilter(QObject* watched, QEvent* event)
+{
+    if ((event->type() == QEvent::Move || event->type() == QEvent::Resize
+         || event->type() == QEvent::ParentChange)
+        && ancestorWidgets_.contains(qobject_cast<QWidget*>(watched))) {
+        if (event->type() == QEvent::ParentChange) {
+            bindAncestorFilters();
+        }
+        updateHoverFromPointer(true);
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+void MemoryPieChart::bindAncestorFilters()
+{
+    for (const QPointer<QWidget>& ancestor : std::as_const(ancestorWidgets_)) {
+        if (ancestor != nullptr) {
+            ancestor->removeEventFilter(this);
+        }
+    }
+    ancestorWidgets_.clear();
+    for (QWidget* ancestor = parentWidget(); ancestor != nullptr; ancestor = ancestor->parentWidget()) {
+        ancestor->installEventFilter(this);
+        ancestorWidgets_.append(ancestor);
+    }
 }
 
 void MemoryPieChart::setMemory(std::uint64_t totalBytes,
@@ -56,6 +117,10 @@ void MemoryPieChart::setMemory(std::uint64_t totalBytes,
                                std::uint64_t zramCapacityBytes,
                                bool zramStatisticsComplete)
 {
+    const Segment previousHoveredSegment = hoveredSegment_;
+    const QString previousTooltip = previousHoveredSegment != Segment::None
+        ? tooltipFor(previousHoveredSegment) : QString();
+    samplingAttempted_ = true;
     totalBytes_ = totalBytes;
     availableBytes_ = std::min(availableBytes, totalBytes);
     usedBytes_ = totalBytes_ - availableBytes_;
@@ -67,28 +132,303 @@ void MemoryPieChart::setMemory(std::uint64_t totalBytes,
     zramCapacityBytes_ = zramStatisticsComplete_ ? zramCapacityBytes : 0;
     regularBytes_ = usedBytes_ - zramRamBytes_;
     hasSnapshot_ = totalBytes_ > 0;
-    hoveredSegment_ = Segment::None;
+    setMinimumHeight(heightForWidth(width()));
+    updateGeometry();
+    if (!hasSnapshot_) {
+        keyboardSelection_ = false;
+        keyboardTooltipSuppressed_ = false;
+    }
+    if (!keyboardSelection_) {
+        const QPoint localPointer = mapFromGlobal(pointerGlobalPosition_);
+        const bool pointerVisible = !isVisible() || visibleRegion().contains(localPointer);
+        hoveredSegment_ = pointerInside_ && pointerVisible
+            ? hoveredSegmentAt(localPointer) : Segment::None;
+    }
+    const QPoint keyboardAnchor = chartRect().center().toPoint();
+    if (keyboardSelection_ && (!isVisible() || !visibleRegion().contains(keyboardAnchor))) {
+        keyboardTooltipSuppressed_ = true;
+    }
+    if (hoveredSegment_ != Segment::None && (!keyboardSelection_ || !keyboardTooltipSuppressed_)) {
+        const QString description = tooltipFor(hoveredSegment_);
+        if (hoveredSegment_ != previousHoveredSegment || !QToolTip::isVisible()
+            || QToolTip::text() != description) {
+            const QPoint tipPosition = keyboardSelection_
+                ? mapToGlobal(keyboardAnchor)
+                : pointerGlobalPosition_;
+            QToolTip::showText(tipPosition, description, keyboardSelection_ ? nullptr : this);
+        }
+    } else if (previousHoveredSegment != Segment::None) {
+        hideTooltipIfOwned(previousTooltip);
+    }
     updateTooltip();
     update();
 }
 
 QSize MemoryPieChart::sizeHint() const
 {
-    return {320, 315};
+    return {320, heightForWidth(320)};
 }
 
 QSize MemoryPieChart::minimumSizeHint() const
 {
-    return {280, 280};
+    return {280, heightForWidth(280)};
+}
+
+bool MemoryPieChart::hasHeightForWidth() const
+{
+    return true;
+}
+
+int MemoryPieChart::heightForWidth(int availableWidth) const
+{
+    return heightForWidth(availableWidth, availableHeight_);
+}
+
+int MemoryPieChart::heightForWidth(int availableWidth, int availableHeight) const
+{
+    const ChartLayout layout = chartLayout(availableWidth, -1, availableHeight);
+    if (overviewMode_) {
+        return static_cast<int>(std::ceil(layout.ring.bottom() + 8.0));
+    }
+    return static_cast<int>(std::ceil(layout.legend.caption.bottom()));
+}
+
+void MemoryPieChart::setOverviewMode(bool enabled)
+{
+    if (overviewMode_ == enabled) {
+        return;
+    }
+    overviewMode_ = enabled;
+    setCursor(enabled ? Qt::PointingHandCursor : Qt::ArrowCursor);
+    setMinimumHeight(heightForWidth(width()));
+    updateGeometry();
+    updateHoverFromPointer(true);
+    updateTooltip();
+    update();
+}
+
+QString MemoryPieChart::detailsText() const
+{
+    QStringList details{tooltipFor(Segment::None)};
+    if (hasSnapshot_) {
+        for (const Segment segment : {Segment::Available, Segment::Regular, Segment::Zram, Segment::ZramLogical}) {
+            details.append(tooltipFor(segment));
+        }
+    }
+    return details.join(QStringLiteral("\n\n"));
+}
+
+void MemoryPieChart::setAvailableHeight(int availableHeight)
+{
+    if (availableHeight_ == availableHeight) {
+        return;
+    }
+    availableHeight_ = availableHeight;
+    setMinimumHeight(heightForWidth(width()));
+    updateGeometry();
+    updateHoverFromPointer(true);
+    update();
+}
+
+void MemoryPieChart::changeEvent(QEvent* event)
+{
+    QWidget::changeEvent(event);
+    if (event->type() == QEvent::FontChange || event->type() == QEvent::ApplicationFontChange) {
+        setMinimumHeight(heightForWidth(width()));
+        updateGeometry();
+        updateHoverFromPointer();
+    }
+}
+
+void MemoryPieChart::resizeEvent(QResizeEvent* event)
+{
+    QWidget::resizeEvent(event);
+    setMinimumHeight(heightForWidth(event->size().width()));
+    updateHoverFromPointer();
+}
+
+void MemoryPieChart::moveEvent(QMoveEvent* event)
+{
+    QWidget::moveEvent(event);
+    updateHoverFromPointer(true);
+}
+
+void MemoryPieChart::updateHoverFromPointer(bool checkVisibleRegion)
+{
+    if (keyboardSelection_) {
+        keyboardTooltipSuppressed_ = true;
+        hideTooltipIfOwned(tooltipFor(hoveredSegment_));
+        return;
+    }
+    if (!pointerInside_) {
+        return;
+    }
+    const QPoint localPointer = mapFromGlobal(pointerGlobalPosition_);
+    const Segment segment = checkVisibleRegion && isVisible()
+        && !visibleRegion().contains(localPointer) ? Segment::None : hoveredSegmentAt(localPointer);
+    if (segment == hoveredSegment_) {
+        return;
+    }
+    const QString previousTooltip = hoveredSegment_ != Segment::None
+        ? tooltipFor(hoveredSegment_) : QString();
+    hoveredSegment_ = segment;
+    if (segment == Segment::None) {
+        hideTooltipIfOwned(previousTooltip);
+    } else {
+        QToolTip::showText(pointerGlobalPosition_, tooltipFor(segment), this);
+    }
+    updateTooltip();
+    update();
+}
+
+void MemoryPieChart::hideEvent(QHideEvent* event)
+{
+    const QString ownedTooltip = hoveredSegment_ != Segment::None
+        ? tooltipFor(hoveredSegment_) : QString();
+    QWidget::hideEvent(event);
+    pointerInside_ = false;
+    keyboardSelection_ = false;
+    keyboardTooltipSuppressed_ = false;
+    hoveredSegment_ = Segment::None;
+    hideTooltipIfOwned(ownedTooltip);
+    updateTooltip();
+    update();
+}
+
+void MemoryPieChart::focusInEvent(QFocusEvent* event)
+{
+    QWidget::focusInEvent(event);
+    updateTooltip();
+    update();
+}
+
+void MemoryPieChart::focusOutEvent(QFocusEvent* event)
+{
+    QWidget::focusOutEvent(event);
+    if (keyboardSelection_) {
+        const QString previousDescription = tooltipFor(hoveredSegment_);
+        keyboardSelection_ = false;
+        keyboardTooltipSuppressed_ = false;
+        const QPoint localPointer = mapFromGlobal(pointerGlobalPosition_);
+        const bool pointerVisible = !isVisible() || visibleRegion().contains(localPointer);
+        hoveredSegment_ = pointerInside_ && pointerVisible
+            ? hoveredSegmentAt(localPointer) : Segment::None;
+        if (hoveredSegment_ == Segment::None) {
+            hideTooltipIfOwned(previousDescription);
+        } else {
+            const QString description = tooltipFor(hoveredSegment_);
+            QToolTip::showText(pointerGlobalPosition_, description, this);
+        }
+    }
+    updateTooltip();
+    update();
+}
+
+void MemoryPieChart::keyPressEvent(QKeyEvent* event)
+{
+    if (overviewMode_ && (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter
+                          || event->key() == Qt::Key_Space)) {
+        event->accept();
+        emit detailsRequested();
+        return;
+    }
+    if (!hasSnapshot_) {
+        QWidget::keyPressEvent(event);
+        return;
+    }
+
+    static constexpr Segment segments[]{Segment::Available, Segment::Regular,
+                                        Segment::Zram, Segment::ZramLogical};
+    int selected = keyboardSelection_ ? static_cast<int>(hoveredSegment_) - 1 : -1;
+    switch (event->key()) {
+    case Qt::Key_Left:
+    case Qt::Key_Up:
+        selected = selected < 0 ? 0 : std::max(0, selected - 1);
+        break;
+    case Qt::Key_Right:
+    case Qt::Key_Down:
+        selected = selected < 0 ? 0 : std::min(3, selected + 1);
+        break;
+    case Qt::Key_Home:
+        selected = 0;
+        break;
+    case Qt::Key_End:
+        selected = 3;
+        break;
+    default:
+        QWidget::keyPressEvent(event);
+        return;
+    }
+
+    const QString previousDescription = tooltipFor(hoveredSegment_);
+    keyboardSelection_ = true;
+    hoveredSegment_ = segments[selected];
+    const QString description = tooltipFor(hoveredSegment_);
+    const QPoint anchor = chartRect().center().toPoint();
+    keyboardTooltipSuppressed_ = !isVisible() || !visibleRegion().contains(anchor);
+    if (!keyboardTooltipSuppressed_) {
+        if (QToolTip::isVisible() && QToolTip::text() == description) {
+            QToolTip::showText(mapToGlobal(anchor), description, this);
+        }
+        QToolTip::showText(mapToGlobal(anchor), description);
+    } else {
+        hideTooltipIfOwned(previousDescription);
+    }
+    updateTooltip();
+    update();
+    event->accept();
 }
 
 QRectF MemoryPieChart::chartRect() const
 {
-    const qreal legendHeight = QFontMetrics(legendFont()).height() * 4.0 + 14.0 + captionHeight();
-    const qreal side = std::max<qreal>(64.0,
-        std::min({200.0, height() - legendHeight - 24.0, width() - 12.0}));
-    const qreal top = (height() - side - legendHeight - 12.0) / 2.0;
-    return QRectF((width() - side) / 2.0, top, side, side);
+    return chartLayout(width(), height()).ring;
+}
+
+QRectF MemoryPieChart::centerRect() const
+{
+    const QRectF bounds = chartRect();
+    return bounds.adjusted(bounds.width() * kLogicalRingInnerInset,
+                           bounds.height() * kLogicalRingInnerInset,
+                           -bounds.width() * kLogicalRingInnerInset,
+                           -bounds.height() * kLogicalRingInnerInset);
+}
+
+MemoryPieChart::CenterTextLayout MemoryPieChart::centerTextLayout() const
+{
+    const double usedPercent = totalBytes_ == 0 ? 0.0
+        : static_cast<double>(usedBytes_) * 100.0 / static_cast<double>(totalBytes_);
+    CenterTextLayout layout;
+    layout.value = QStringLiteral("%1%").arg(QString::number(usedPercent, 'f', 1));
+    layout.valueFont = font();
+    layout.valueFont.setPointSizeF(std::max(11.0, layout.valueFont.pointSizeF() + 6.0));
+    layout.valueFont.setWeight(QFont::DemiBold);
+    layout.labelFont = font();
+    layout.labelFont.setPointSizeF(std::max(8.0, layout.labelFont.pointSizeF() - 1.0));
+
+    const QRectF available = centerRect().adjusted(2.0, 2.0, -2.0, -2.0);
+    constexpr qreal labelGap = 6.0;
+    const auto fits = [&]() {
+        const QFontMetrics valueMetrics(layout.valueFont);
+        const QFontMetrics labelMetrics(layout.labelFont);
+        return valueMetrics.horizontalAdvance(layout.value) <= available.width()
+            && labelMetrics.horizontalAdvance(QStringLiteral("物理已用")) <= available.width()
+            && valueMetrics.height() + labelMetrics.height() + labelGap <= available.height();
+    };
+    while (!fits() && layout.valueFont.pointSizeF() > 8.0) {
+        layout.valueFont.setPointSizeF(std::max(8.0, layout.valueFont.pointSizeF() - 1.0));
+    }
+    while (!fits() && layout.labelFont.pointSizeF() > 7.0) {
+        layout.labelFont.setPointSizeF(std::max(7.0, layout.labelFont.pointSizeF() - 1.0));
+    }
+
+    const QFontMetrics valueMetrics(layout.valueFont);
+    const QFontMetrics labelMetrics(layout.labelFont);
+    const qreal contentHeight = valueMetrics.height() + labelMetrics.height() + labelGap;
+    const qreal textTop = centerRect().center().y() - contentHeight / 2.0;
+    layout.valueRect = QRectF(available.left(), textTop, available.width(), valueMetrics.height());
+    layout.labelRect = QRectF(available.left(), textTop + valueMetrics.height() + labelGap,
+                              available.width(), labelMetrics.height());
+    return layout;
 }
 
 QFont MemoryPieChart::legendFont() const
@@ -100,25 +440,198 @@ QFont MemoryPieChart::legendFont() const
 
 QRectF MemoryPieChart::legendRect() const
 {
-    const qreal rowHeight = QFontMetrics(legendFont()).height() * 2.0 + 4.0;
-    const qreal legendHeight = rowHeight * 2.0 + 6.0;
-    const qreal legendWidth = std::min<qreal>(280.0, width() - 12.0);
-    return QRectF((width() - legendWidth) / 2.0, chartRect().bottom() + 12.0,
-                  legendWidth, legendHeight);
+    return chartLayout(width(), height()).legend.bounds;
 }
 
 QRectF MemoryPieChart::legendItemRect(int index) const
 {
-    const QRectF bounds = legendRect();
-    const qreal columnWidth = (bounds.width() - 12.0) / 2.0;
-    const qreal rowHeight = (bounds.height() - 6.0) / 2.0;
-    return QRectF(bounds.left() + (index % 2) * (columnWidth + 12.0),
-                  bounds.top() + (index / 2) * (rowHeight + 6.0), columnWidth, rowHeight);
+    return chartLayout(width(), height()).legend.items.at(static_cast<std::size_t>(index));
 }
 
 qreal MemoryPieChart::captionHeight() const
 {
-    return QFontMetrics(legendFont()).height() + 10.0;
+    return chartLayout(width(), height()).legend.caption.height() + kCaptionSpacing;
+}
+
+MemoryPieChart::ChartLayout MemoryPieChart::chartLayout(int availableWidth, int renderedHeight) const
+{
+    return chartLayout(availableWidth, renderedHeight, availableHeight_);
+}
+
+MemoryPieChart::ChartLayout MemoryPieChart::chartLayout(int availableWidth, int renderedHeight, int availableHeight) const
+{
+    ChartLayout layout;
+    if (overviewMode_) {
+        const qreal heightBudget = availableHeight < 0 ? kMaximumChartDiameter : availableHeight - 16.0;
+        const qreal diameter = std::clamp(std::min(availableWidth - 16.0, heightBudget),
+                                          180.0, kMaximumChartDiameter);
+        const qreal top = renderedHeight < 0 ? 8.0 : (renderedHeight - diameter) / 2.0;
+        layout.ring = QRectF((availableWidth - diameter) / 2.0, top, diameter, diameter);
+        return layout;
+    }
+    layout.legend = legendLayout(availableWidth);
+    const qreal legendHeight = layout.legend.caption.bottom() + kLegendSpacing;
+    const qreal diameterBudget = availableHeight < 0 ? kMaximumChartDiameter
+        : availableHeight - legendHeight;
+    const qreal stackedDiameter = std::clamp(std::min(availableWidth - 12.0, diameterBudget),
+                                             kMinimumChartDiameter, kMaximumChartDiameter);
+    layout.ring = QRectF((availableWidth - stackedDiameter) / 2.0, 0.0, stackedDiameter, stackedDiameter);
+    QPointF legendOffset(0.0, stackedDiameter + kLegendSpacing);
+    if (availableHeight >= 0 && stackedDiameter < kMaximumChartDiameter) {
+        LegendLayout column = legendLayout(availableWidth - static_cast<int>(kMinimumChartDiameter + kLegendSpacing), true);
+        const qreal captionHeight = layout.legend.caption.height();
+        const qreal sideDiameter = std::min({kMaximumChartDiameter,
+            availableWidth - column.bounds.width() - kLegendSpacing,
+            std::max(kMinimumChartDiameter, availableHeight - captionHeight - kCaptionSpacing)});
+        const qreal sideHeight = std::max(sideDiameter, column.bounds.height())
+            + kCaptionSpacing + captionHeight;
+        if (column.bounds.width() >= column.minimumColumnWidth
+            && sideDiameter >= stackedDiameter && sideHeight < stackedDiameter + legendHeight) {
+            const qreal rowHeight = std::max(sideDiameter, column.bounds.height());
+            const qreal rowWidth = sideDiameter + kLegendSpacing + column.bounds.width();
+            const qreal rowLeft = (availableWidth - rowWidth) / 2.0;
+            layout.ring = QRectF(rowLeft, (rowHeight - sideDiameter) / 2.0, sideDiameter, sideDiameter);
+            legendOffset = QPointF(layout.ring.right() + kLegendSpacing - column.bounds.left(),
+                                    (rowHeight - column.bounds.height()) / 2.0);
+            layout.legend = column;
+            layout.legend.caption = QRectF(-legendOffset.x(), rowHeight + kCaptionSpacing - legendOffset.y(),
+                                            availableWidth, captionHeight);
+        }
+    }
+    if (renderedHeight >= 0) {
+        const qreal naturalHeight = layout.legend.caption.translated(legendOffset).bottom();
+        const qreal top = (renderedHeight - naturalHeight) / 2.0;
+        layout.ring.translate(0.0, top);
+        legendOffset.ry() += top;
+    }
+    layout.legend.bounds.translate(legendOffset);
+    layout.legend.caption.translate(legendOffset);
+    for (QRectF& bounds : layout.legend.items) {
+        bounds.translate(legendOffset);
+    }
+    for (QRectF& bounds : layout.legend.names) {
+        bounds.translate(legendOffset);
+    }
+    for (QRectF& bounds : layout.legend.amounts) {
+        bounds.translate(legendOffset);
+    }
+    return layout;
+}
+
+MemoryPieChart::LegendLayout MemoryPieChart::legendLayout(int availableWidth, bool singleColumn) const
+{
+    LegendLayout layout;
+    QFont nameFont = legendFont();
+    nameFont.setWeight(QFont::DemiBold);
+    const QFontMetrics nameMetrics(nameFont);
+    const QFontMetrics amountMetrics(legendFont());
+    int idealItemWidth = 0;
+    for (int row = 0; row < 4; ++row) {
+        const QRect textBounds(0, 0, 10000, 10000);
+        idealItemWidth = std::max({idealItemWidth,
+            nameMetrics.horizontalAdvance(legendNameText(row)) + 13,
+            amountMetrics.horizontalAdvance(legendAmountText(row)) + 13,
+            nameMetrics.boundingRect(textBounds, Qt::TextWordWrap, legendNameText(row)).width() + 14,
+            amountMetrics.boundingRect(textBounds, Qt::TextWordWrap, legendAmountText(row)).width() + 14});
+    }
+    layout.minimumColumnWidth = idealItemWidth;
+    const int legendWidth = singleColumn ? std::min(idealItemWidth, std::max(1, availableWidth))
+        : std::min(std::max(280, 2 * idealItemWidth + 12), std::max(1, availableWidth - 12));
+    const int columns = !singleColumn && (legendWidth - 12) / 2 >= idealItemWidth ? 2 : 1;
+    const int itemWidth = (legendWidth - (columns - 1) * 12) / columns;
+    const int textWidth = std::max(1, itemWidth - 13);
+    const int legendLeft = (availableWidth - legendWidth) / 2;
+    int rowTop = 0;
+    for (int first = 0; first < 4; first += columns) {
+        int rowHeight = 0;
+        for (int column = 0; column < columns; ++column) {
+            const int index = first + column;
+            const auto itemIndex = static_cast<std::size_t>(index);
+            const int itemLeft = legendLeft + column * (itemWidth + 12);
+            const QRect textBounds(0, 0, textWidth, 10000);
+            const int nameHeight = nameMetrics.boundingRect(textBounds, Qt::TextWordWrap,
+                                                             legendNameText(index)).height();
+            const int amountHeight = amountMetrics.boundingRect(textBounds, Qt::TextWordWrap,
+                                                                 legendAmountText(index)).height();
+            layout.names[itemIndex] = QRectF(itemLeft + 13, rowTop, textWidth, nameHeight);
+            layout.amounts[itemIndex] = QRectF(itemLeft + 13, rowTop + nameHeight + 1, textWidth, amountHeight);
+            rowHeight = std::max(rowHeight, nameHeight + 1 + amountHeight + 1);
+        }
+        for (int column = 0; column < columns; ++column) {
+            layout.items[static_cast<std::size_t>(first + column)] = QRectF(
+                legendLeft + column * (itemWidth + 12), rowTop, itemWidth, rowHeight);
+        }
+        rowTop += rowHeight + 4;
+    }
+    layout.bounds = QRectF(legendLeft, 0, legendWidth, rowTop - 4);
+    const int captionWidth = std::max(1, availableWidth);
+    const int textHeight = amountMetrics.boundingRect(QRect(0, 0, captionWidth, 10000),
+                                                       Qt::TextWordWrap, captionDisplayText(captionWidth)).height();
+    layout.caption = QRectF(0, layout.bounds.bottom() + kCaptionSpacing, captionWidth, textHeight);
+    return layout;
+}
+
+QString MemoryPieChart::captionText() const
+{
+    if (!hasSnapshot_) {
+        return samplingAttempted_ ? QStringLiteral("物理内存统计不可读")
+                                  : QStringLiteral("等待有效的物理内存采样");
+    }
+    if (!zramStatisticsComplete_) {
+        return QStringLiteral("zram 统计不完整 · 无法单独分摊");
+    }
+    if (zramCapacityBytes_ == 0) {
+        return QStringLiteral("外圈 RAM · zram 容量未启用或不可读");
+    }
+    return QStringLiteral("外圈 RAM · 内圈 zram 逻辑使用率");
+}
+
+QString MemoryPieChart::captionDisplayText(int availableWidth) const
+{
+    QString text = captionText();
+    if (text.contains(QStringLiteral(" · "))
+        && QFontMetrics(legendFont()).horizontalAdvance(text) > std::max(1, availableWidth)) {
+        text.replace(QStringLiteral(" · "), QStringLiteral("\n"));
+    }
+    return text;
+}
+
+QString MemoryPieChart::legendNameText(int row) const
+{
+    const QString names[]{
+        QStringLiteral("估算可用"), zramStatisticsComplete_ ? QStringLiteral("其他已用") : QStringLiteral("物理已用"),
+        QStringLiteral("zram 实际"), QStringLiteral("zram 逻辑")};
+    return names[row];
+}
+
+QString MemoryPieChart::legendAmountText(int row) const
+{
+    if (!hasSnapshot_) {
+        return QStringLiteral("--");
+    }
+    if (!zramStatisticsComplete_ && row >= 2) {
+        return QStringLiteral("统计不完整");
+    }
+    if (row == 2 && zramValueClamped_) {
+        return QStringLiteral("%1 · 图形封顶").arg(formatBytes(zramReportedBytes_));
+    }
+    if (row == 3) {
+        const QString amount = formatBytes(zramLogicalBytes_);
+        return zramCapacityBytes_ > 0
+            ? QStringLiteral("%1 · %2").arg(amount, zramLogicalPercentText())
+            : QStringLiteral("%1 · 容量不可用").arg(amount);
+    }
+    const std::uint64_t values[] = {availableBytes_, regularBytes_, zramRamBytes_, zramLogicalBytes_};
+    return QStringLiteral("%1 · %2").arg(formatBytes(values[row]), formatPercent(values[row], totalBytes_));
+}
+
+QString MemoryPieChart::zramLogicalPercentText() const
+{
+    QString result = formatPercent(zramLogicalBytes_, zramCapacityBytes_);
+    if (zramCapacityBytes_ > 0 && zramLogicalBytes_ > zramCapacityBytes_) {
+        result += QStringLiteral(" · 图形封顶");
+    }
+    return result;
 }
 
 QColor MemoryPieChart::segmentColor(Segment segment) const
@@ -155,7 +668,7 @@ QString MemoryPieChart::segmentName(Segment segment) const
 QString MemoryPieChart::tooltipFor(Segment segment) const
 {
     if (!hasSnapshot_ || totalBytes_ == 0) {
-        return QStringLiteral("等待有效的物理内存采样");
+        return captionText();
     }
 
     std::uint64_t bytes = 0;
@@ -189,7 +702,7 @@ QString MemoryPieChart::tooltipFor(Segment segment) const
         bytes = zramLogicalBytes_;
         return QStringLiteral("zram 逻辑数据（内圈）\n%1 / %2（%3）\n压缩前的数据量 / zram 设备逻辑容量。与外圈分别计算，不作为额外物理 RAM；实际 RAM 为 %4。交换槽位的余量另见交换区指标。")
             .arg(formatBytes(bytes), capacityText,
-                 formatPercent(bytes, zramCapacityBytes_), formatBytes(zramReportedBytes_));
+                 zramLogicalPercentText(), formatBytes(zramReportedBytes_));
     case Segment::None:
         if (!zramStatisticsComplete_) {
             return QStringLiteral("物理已用 %1 / %2（%3）\nzram 统计不完整，无法单独分摊。外圈显示估算可用和包含 zram 的物理已用，内圈未绘制。")
@@ -198,7 +711,7 @@ QString MemoryPieChart::tooltipFor(Segment segment) const
         return QStringLiteral("物理已用 %1 / %2（%3）\n外圈：估算可用、其他已用和 zram 实际 RAM，相加等于物理总量。\n内圈：zram 逻辑数据 %4 / %5（%6），不与物理容量相加。\n估算可用不保证后续分配成功，需结合交换区余量和 PSI 判断压力。")
             .arg(formatBytes(usedBytes_), formatBytes(totalBytes_),
                  formatPercent(usedBytes_, totalBytes_), formatBytes(zramLogicalBytes_),
-                 capacityText, formatPercent(zramLogicalBytes_, zramCapacityBytes_));
+                 capacityText, zramLogicalPercentText());
     }
 
     QString result = QStringLiteral("%1\n%2 / %3 (%4)\n%5")
@@ -209,6 +722,13 @@ QString MemoryPieChart::tooltipFor(Segment segment) const
                       .arg(formatBytes(zramReportedBytes_));
     }
     return result;
+}
+
+void MemoryPieChart::hideTooltipIfOwned(const QString& description) const
+{
+    if (!description.isEmpty() && QToolTip::isVisible() && QToolTip::text() == description) {
+        QToolTip::hideText();
+    }
 }
 
 MemoryPieChart::Segment MemoryPieChart::segmentAt(const QPointF& point) const
@@ -222,9 +742,20 @@ MemoryPieChart::Segment MemoryPieChart::segmentAt(const QPointF& point) const
     if (distance > outerRadius || totalBytes_ == 0) {
         return Segment::None;
     }
-    if (distance < outerRadius * 0.78) {
-        return zramCapacityBytes_ > 0 && distance >= outerRadius * 0.58 && distance <= outerRadius * 0.68
-            ? Segment::ZramLogical : Segment::None;
+    if (zramCapacityBytes_ > 0
+        && distance >= outerRadius * kLogicalRingInnerRadius
+        && distance <= outerRadius * kLogicalRingOuterRadius) {
+        const double ratio = static_cast<double>(std::min(zramLogicalBytes_, zramCapacityBytes_))
+            / static_cast<double>(zramCapacityBytes_);
+        if (ratio <= 0.0) {
+            return Segment::None;
+        }
+        double angle = std::atan2(dy, dx) * 180.0 / 3.14159265358979323846;
+        angle = std::fmod(angle + 90.0 + 360.0, 360.0);
+        return angle <= ratio * 360.0 ? Segment::ZramLogical : Segment::None;
+    }
+    if (distance < outerRadius * kPhysicalRingInnerRadius) {
+        return Segment::None;
     }
 
     double angle = std::atan2(dy, dx) * 180.0 / 3.14159265358979323846;
@@ -242,6 +773,25 @@ MemoryPieChart::Segment MemoryPieChart::segmentAt(const QPointF& point) const
     return Segment::Zram;
 }
 
+MemoryPieChart::Segment MemoryPieChart::hoveredSegmentAt(const QPointF& point) const
+{
+    if (!hasSnapshot_) {
+        return Segment::None;
+    }
+    Segment segment = segmentAt(point);
+    if (overviewMode_) {
+        return segment;
+    }
+    const Segment legendSegments[] = {
+        Segment::Available, Segment::Regular, Segment::Zram, Segment::ZramLogical};
+    for (int row = 0; row < 4; ++row) {
+        if (legendItemRect(row).contains(point)) {
+            return legendSegments[row];
+        }
+    }
+    return segment;
+}
+
 void MemoryPieChart::paintEvent(QPaintEvent* event)
 {
     Q_UNUSED(event)
@@ -252,11 +802,6 @@ void MemoryPieChart::paintEvent(QPaintEvent* event)
     const QColor textColor = palette().color(QPalette::WindowText);
     const QColor mutedColor = palette().color(QPalette::PlaceholderText);
     const QRectF bounds = chartRect();
-    const QRectF centerRect = bounds.adjusted(bounds.width() * 0.21,
-                                              bounds.height() * 0.21,
-                                              -bounds.width() * 0.21,
-                                              -bounds.height() * 0.21);
-
     if (hasSnapshot_ && totalBytes_ > 0) {
         const Segment segments[] = {
             Segment::Available, Segment::Regular, Segment::Zram};
@@ -289,11 +834,15 @@ void MemoryPieChart::paintEvent(QPaintEvent* event)
 
         painter.setPen(Qt::NoPen);
         painter.setBrush(palette().color(QPalette::Window));
-        painter.drawEllipse(bounds.adjusted(bounds.width() * 0.11, bounds.height() * 0.11,
-                                            -bounds.width() * 0.11, -bounds.height() * 0.11));
+        painter.drawEllipse(bounds.adjusted(bounds.width() * kPhysicalRingInnerInset,
+                                            bounds.height() * kPhysicalRingInnerInset,
+                                            -bounds.width() * kPhysicalRingInnerInset,
+                                            -bounds.height() * kPhysicalRingInnerInset));
         if (zramCapacityBytes_ > 0) {
-            const QRectF innerRing = bounds.adjusted(bounds.width() * 0.16, bounds.height() * 0.16,
-                                                     -bounds.width() * 0.16, -bounds.height() * 0.16);
+            const QRectF innerRing = bounds.adjusted(bounds.width() * kLogicalRingOuterInset,
+                                                     bounds.height() * kLogicalRingOuterInset,
+                                                     -bounds.width() * kLogicalRingOuterInset,
+                                                     -bounds.height() * kLogicalRingOuterInset);
             QColor trackColor = palette().color(QPalette::Mid);
             trackColor.setAlpha(90);
             painter.setBrush(trackColor);
@@ -305,49 +854,31 @@ void MemoryPieChart::paintEvent(QPaintEvent* event)
             painter.drawPie(innerRing, 90 * 16, -static_cast<int>(std::llround(ratio * 360.0 * 16.0)));
         }
         painter.setBrush(palette().color(QPalette::Window));
-        painter.drawEllipse(centerRect);
+        painter.drawEllipse(centerRect());
 
-        const double usedPercent = static_cast<double>(usedBytes_) * 100.0
-            / static_cast<double>(totalBytes_);
-        QFont valueFont = font();
-        valueFont.setPointSize(std::max(11, valueFont.pointSize() + 6));
-        valueFont.setWeight(QFont::DemiBold);
-        painter.setFont(valueFont);
+        const CenterTextLayout textLayout = centerTextLayout();
+        painter.setFont(textLayout.valueFont);
         painter.setPen(textColor);
-        const QFontMetrics valueMetrics(valueFont);
-        QFont labelFont = font();
-        labelFont.setPointSize(std::max(8, labelFont.pointSize() - 1));
-        const QFontMetrics labelMetrics(labelFont);
-        constexpr qreal labelGap = 6.0;
-        const qreal textHeight = static_cast<qreal>(valueMetrics.height() + labelMetrics.height()) + labelGap;
-        const qreal textTop = centerRect.center().y() - textHeight / 2.0;
-        const QRectF valueRect(centerRect.left(), textTop, centerRect.width(), valueMetrics.height());
-        painter.drawText(valueRect, Qt::AlignCenter,
-                         QStringLiteral("%1%").arg(QString::number(usedPercent, 'f', 1)));
-        painter.setFont(labelFont);
+        painter.drawText(textLayout.valueRect, Qt::AlignCenter, textLayout.value);
+        painter.setFont(textLayout.labelFont);
         painter.setPen(mutedColor);
-        const QRectF labelRect(centerRect.left(), textTop + valueMetrics.height() + labelGap,
-                               centerRect.width(), labelMetrics.height());
-        painter.drawText(labelRect, Qt::AlignCenter, QStringLiteral("物理已用"));
+        painter.drawText(textLayout.labelRect, Qt::AlignCenter, QStringLiteral("物理已用"));
     } else {
         painter.setPen(QPen(palette().color(QPalette::Mid), 8.0, Qt::SolidLine, Qt::RoundCap));
         painter.setBrush(Qt::NoBrush);
         painter.drawEllipse(bounds.adjusted(5, 5, -5, -5));
         painter.setPen(mutedColor);
-        painter.drawText(bounds, Qt::AlignCenter, QStringLiteral("等待采样"));
+        painter.drawText(bounds, Qt::AlignCenter, samplingAttempted_ ? QStringLiteral("采样不可读")
+                                                                   : QStringLiteral("等待采样"));
     }
 
     const Segment legendSegments[] = {
         Segment::Available, Segment::Regular, Segment::Zram, Segment::ZramLogical};
-    const QString legendNames[] = {
-        QStringLiteral("估算可用"), zramStatisticsComplete_ ? QStringLiteral("其他已用") : QStringLiteral("物理已用"),
-        QStringLiteral("zram 实际"), QStringLiteral("zram 逻辑")};
-    const std::uint64_t legendValues[] = {
-        availableBytes_, regularBytes_, zramRamBytes_, zramLogicalBytes_};
-
-    for (int row = 0; row < 4; ++row) {
+    const LegendLayout layout = chartLayout(width(), height()).legend;
+    for (int row = 0; !overviewMode_ && row < 4; ++row) {
         const Segment segment = legendSegments[row];
-        const QRectF itemRect = legendItemRect(row);
+        const auto itemIndex = static_cast<std::size_t>(row);
+        const QRectF itemRect = layout.items[itemIndex];
         const bool hovered = hoveredSegment_ == segment;
         constexpr qreal markerSize = 7.0;
         QFont nameFont = legendFont();
@@ -360,72 +891,109 @@ void MemoryPieChart::paintEvent(QPaintEvent* event)
                                       markerSize, markerSize), 1.5, 1.5);
         painter.setFont(nameFont);
         painter.setPen(textColor);
-        const QString name = legendNames[row];
-        const QRectF nameRect(itemRect.left() + 13.0, itemRect.top(), itemRect.width() - 13.0, lineHeight);
-        painter.drawText(nameRect, Qt::AlignLeft | Qt::AlignVCenter,
-                         nameMetrics.elidedText(name, Qt::ElideRight, static_cast<int>(nameRect.width())));
+        painter.drawText(layout.names[itemIndex],
+                         Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap, legendNameText(row));
 
         const QFont amountFont = legendFont();
         painter.setFont(amountFont);
         painter.setPen(mutedColor);
-        const QString amount = !hasSnapshot_ ? QStringLiteral("--")
-            : !zramStatisticsComplete_ && row >= 2 ? QStringLiteral("统计不完整")
-            : row == 2 && zramValueClamped_ ? QStringLiteral("%1 · 图形封顶").arg(formatBytes(zramReportedBytes_))
-            : row == 3 ? QStringLiteral("%1 · %2").arg(formatBytes(zramLogicalBytes_),
-                                                      formatPercent(zramLogicalBytes_, zramCapacityBytes_))
-                       : QStringLiteral("%1 · %2").arg(formatBytes(legendValues[row]),
-                                                      formatPercent(legendValues[row], totalBytes_));
-        const QRectF amountRect(itemRect.left() + 13.0, itemRect.top() + lineHeight + 2.0,
-                                itemRect.width() - 13.0, lineHeight);
-        painter.drawText(amountRect, Qt::AlignLeft | Qt::AlignVCenter,
-                         QFontMetrics(amountFont).elidedText(amount, Qt::ElideRight, static_cast<int>(amountRect.width())));
+        painter.drawText(layout.amounts[itemIndex],
+                         Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap, legendAmountText(row));
+        if (keyboardSelection_ && hoveredSegment_ == segment) {
+            painter.setBrush(Qt::NoBrush);
+            painter.setPen(QPen(segmentColor(segment), 1.2));
+            painter.drawRoundedRect(itemRect.adjusted(1.0, 1.0, -1.0, -1.0), 2.0, 2.0);
+        }
     }
-    painter.setFont(legendFont());
-    painter.setPen(mutedColor);
-    const QRectF caption(0.0, legendRect().bottom() + 10.0, width(), captionHeight() - 10.0);
-    painter.drawText(caption, Qt::AlignCenter, zramStatisticsComplete_
-                         ? QStringLiteral("外圈 RAM · 内圈 zram 逻辑使用率")
-                         : QStringLiteral("zram 统计不完整 · 无法单独分摊"));
+    if (!overviewMode_) {
+        painter.setFont(legendFont());
+        painter.setPen(mutedColor);
+        painter.drawText(layout.caption, Qt::AlignCenter | Qt::TextWordWrap,
+                         captionDisplayText(width()));
+    }
+    if (hasFocus()) {
+        QStyleOptionFocusRect option;
+        option.initFrom(this);
+        option.rect = rect().adjusted(2, 2, -2, -2);
+        option.backgroundColor = palette().color(QPalette::Base);
+        style()->drawPrimitive(QStyle::PE_FrameFocusRect, &option, &painter, this);
+    }
+}
+
+void MemoryPieChart::mouseReleaseEvent(QMouseEvent* event)
+{
+    if (overviewMode_ && event->button() == Qt::LeftButton && chartRect().contains(event->position())) {
+        event->accept();
+        emit detailsRequested();
+        return;
+    }
+    QWidget::mouseReleaseEvent(event);
 }
 
 void MemoryPieChart::mouseMoveEvent(QMouseEvent* event)
 {
-    Segment segment = segmentAt(event->position());
-    const Segment legendSegments[] = {
-        Segment::Available, Segment::Regular, Segment::Zram, Segment::ZramLogical};
-    for (int row = 0; row < 4; ++row) {
-        if (legendItemRect(row).contains(event->position())) {
-            segment = legendSegments[row];
-            break;
-        }
-    }
+    const bool wasKeyboardSelection = keyboardSelection_;
+    keyboardSelection_ = false;
+    keyboardTooltipSuppressed_ = false;
+    const Segment previousHoveredSegment = hoveredSegment_;
+    pointerInside_ = true;
+    pointerGlobalPosition_ = event->globalPosition().toPoint();
+    const Segment segment = hoveredSegmentAt(mapFromGlobal(pointerGlobalPosition_));
     if (segment != hoveredSegment_) {
         hoveredSegment_ = segment;
+        if (segment == Segment::None) {
+            hideTooltipIfOwned(tooltipFor(previousHoveredSegment));
+        } else {
+            QToolTip::showText(event->globalPosition().toPoint(), tooltipFor(segment), this);
+        }
         update();
         updateTooltip();
     } else if (segment != Segment::None) {
-        QToolTip::showText(event->globalPosition().toPoint(), tooltipFor(segment), this);
+        const QString description = tooltipFor(segment);
+        if (wasKeyboardSelection || !QToolTip::isVisible() || QToolTip::text() != description) {
+            QToolTip::showText(event->globalPosition().toPoint(), description, this);
+        }
+    }
+    if (wasKeyboardSelection) {
+        updateTooltip();
+        update();
     }
     QWidget::mouseMoveEvent(event);
 }
 
 void MemoryPieChart::leaveEvent(QEvent* event)
 {
+    const Segment previousHoveredSegment = hoveredSegment_;
+    pointerInside_ = false;
+    if (keyboardSelection_ && hasFocus()) {
+        QWidget::leaveEvent(event);
+        return;
+    }
     hoveredSegment_ = Segment::None;
-    QToolTip::hideText();
+    hideTooltipIfOwned(tooltipFor(previousHoveredSegment));
+    updateTooltip();
     update();
     QWidget::leaveEvent(event);
 }
 
 void MemoryPieChart::updateTooltip()
 {
+    QString description;
     if (hoveredSegment_ != Segment::None) {
-        setToolTip(tooltipFor(hoveredSegment_));
+        description = tooltipFor(hoveredSegment_);
     } else if (hasSnapshot_) {
-        setToolTip(tooltipFor(Segment::None));
+        description = tooltipFor(Segment::None);
     } else {
-        setToolTip(QStringLiteral("等待有效的物理内存采样"));
+        description = captionText();
     }
+    if (overviewMode_) {
+        description += QStringLiteral("\n点击环图或按 Enter / 空格查看完整内存详情。");
+    }
+    setToolTip(description);
+    if (hasSnapshot_ && (hasFocus() || keyboardSelection_)) {
+        description += QStringLiteral("\n使用方向键浏览分区，Home 和 End 跳至首项或末项。");
+    }
+    setAccessibleDescription(description);
 }
 
 } // namespace memonitor

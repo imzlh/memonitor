@@ -9,6 +9,7 @@
 
 class QDBusVirtualObject;
 class QTimer;
+class WindowTrackerTest;
 
 namespace memonitor {
 
@@ -28,7 +29,7 @@ struct WindowInfo {
 
 class WindowTracker final : public QObject {
 public:
-    using UpdateHandler = std::function<void(const QVector<WindowInfo>&)>;
+    using UpdateHandler = std::function<void(QVector<WindowInfo>)>;
 
     explicit WindowTracker(UpdateHandler handler, QObject* parent = nullptr);
     ~WindowTracker() override;
@@ -36,9 +37,12 @@ public:
     [[nodiscard]] bool isAvailable() const;
 
 private:
+    friend class ::WindowTrackerTest;
+
     void beginSetup();
     void scheduleRetry();
     void failSetup(quint64 attempt, const QString& reason);
+    void removeReceiver();
     void removeScriptFile();
 
     UpdateHandler handler_;
@@ -46,6 +50,7 @@ private:
     QTimer* retryTimer_ = nullptr;
     QTimer* updateTimer_ = nullptr;
     QString serviceName_;
+    QString receiverPath_;
     QString scriptName_;
     QString scriptPath_;
     QString scriptObjectPath_;

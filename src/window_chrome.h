@@ -1,13 +1,17 @@
 #pragma once
 
+#include <QIcon>
 #include <QObject>
 #include <QToolButton>
 
 #include <array>
 
+class QPalette;
 class QWidget;
 
 namespace memonitor {
+
+QIcon makeSamplingControlIcon(bool paused, const QPalette& palette);
 
 class WindowCaptionButton final : public QToolButton {
 public:

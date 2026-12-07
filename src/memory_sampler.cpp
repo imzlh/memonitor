@@ -6,14 +6,19 @@
 #include <QHash>
 #include <QIODevice>
 #include <QList>
+#include <QSet>
 #include <QStringList>
 
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <fcntl.h>
 #include <limits>
+#include <optional>
 #include <pwd.h>
 #include <sys/types.h>
+#include <sys/statvfs.h>
+#include <time.h>
 #include <unistd.h>
 #include <utility>
 
@@ -21,6 +26,27 @@ namespace memonitor {
 namespace {
 
 using Bytes = std::uint64_t;
+constexpr qsizetype kMaximumCommandLineBytes = 4096;
+
+std::uint64_t bootTimeTicks()
+{
+    const long configuredTicksPerSecond = ::sysconf(_SC_CLK_TCK);
+    timespec bootTime{};
+    if (configuredTicksPerSecond <= 0 || ::clock_gettime(CLOCK_BOOTTIME, &bootTime) != 0
+        || bootTime.tv_sec < 0) {
+        return 0;
+    }
+
+    const auto ticksPerSecond = static_cast<std::uint64_t>(configuredTicksPerSecond);
+    constexpr std::uint64_t nanosecondsPerSecond = 1000000000U;
+    const auto seconds = static_cast<std::uint64_t>(bootTime.tv_sec);
+    if (ticksPerSecond > nanosecondsPerSecond
+        || seconds > (std::numeric_limits<std::uint64_t>::max() - ticksPerSecond) / ticksPerSecond) {
+        return 0;
+    }
+    return seconds * ticksPerSecond
+        + static_cast<std::uint64_t>(bootTime.tv_nsec) * ticksPerSecond / nanosecondsPerSecond;
+}
 
 bool parseUnsignedCounter(const QByteArray& text, Bytes& value)
 {
@@ -74,6 +100,261 @@ bool readProcFile(const QString& path, QByteArray& contents)
     }
     contents = file.readAll();
     return file.error() == QFileDevice::NoError;
+}
+
+QByteArray decodeMountInfoField(const QByteArray& encoded)
+{
+    QByteArray decoded;
+    decoded.reserve(encoded.size());
+    for (qsizetype index = 0; index < encoded.size(); ++index) {
+        if (encoded.at(index) == '\\' && index + 3 < encoded.size()) {
+            const QByteArray escape = encoded.mid(index + 1, 3);
+            if (escape == "040" || escape == "011" || escape == "012" || escape == "134") {
+                decoded.append(escape == "040" ? ' ' : escape == "011" ? '\t' : escape == "012" ? '\n' : '\\');
+                index += 3;
+                continue;
+            }
+        }
+        decoded.append(encoded.at(index));
+    }
+    return decoded;
+}
+
+bool multiplyFilesystemBytes(std::uint64_t count, std::uint64_t size, std::uint64_t& result)
+{
+    if (size == 0 || count > std::numeric_limits<std::uint64_t>::max() / size) {
+        return false;
+    }
+    result = count * size;
+    return true;
+}
+
+bool readMountId(const QString& path, Bytes& mountId, int& descriptor)
+{
+    descriptor = -1;
+    const QByteArray nativePath = path.toLocal8Bit();
+    descriptor = ::open(nativePath.constData(), O_PATH | O_CLOEXEC);
+    if (descriptor < 0) {
+        return false;
+    }
+    QFile info(QStringLiteral("/proc/self/fdinfo/%1").arg(descriptor));
+    if (!info.open(QIODevice::ReadOnly)) {
+        ::close(descriptor);
+        descriptor = -1;
+        return false;
+    }
+    const QByteArray contents = info.readAll();
+    bool foundMountId = false;
+    for (const QByteArray& line : contents.split('\n')) {
+        if (!line.startsWith("mnt_id:")) {
+            continue;
+        }
+        foundMountId = parseUnsignedCounter(line.mid(7).trimmed(), mountId);
+        break;
+    }
+    if (!foundMountId) {
+        ::close(descriptor);
+        descriptor = -1;
+    }
+    return foundMountId;
+}
+
+MemoryDiskUsage readMemoryDiskUsage(const QString& mountPoint, const QString& filesystemMountPoint, bool tmpfs,
+                                   const QString& statisticsPath = QString(), int statisticsDescriptor = -1)
+{
+    MemoryDiskUsage usage;
+    usage.mountPoint = mountPoint;
+    usage.filesystemMountPoint = filesystemMountPoint;
+    usage.tmpfs = tmpfs;
+    if (!tmpfs) {
+        usage.readable = true;
+        return usage;
+    }
+
+    struct statvfs statistics {
+    };
+    const QString& path = statisticsPath.isEmpty() ? mountPoint : statisticsPath;
+    const int statisticsResult = statisticsDescriptor >= 0
+        ? ::fstatvfs(statisticsDescriptor, &statistics)
+        : ::statvfs(path.toLocal8Bit().constData(), &statistics);
+    if (statisticsResult != 0) {
+        return usage;
+    }
+
+    const std::uint64_t blockSize = statistics.f_frsize != 0 ? statistics.f_frsize : statistics.f_bsize;
+    std::uint64_t totalBytes = 0;
+    std::uint64_t freeBytes = 0;
+    std::uint64_t availableBytes = 0;
+    if (!multiplyFilesystemBytes(statistics.f_blocks, blockSize, totalBytes)
+        || !multiplyFilesystemBytes(statistics.f_bfree, blockSize, freeBytes)
+        || !multiplyFilesystemBytes(statistics.f_bavail, blockSize, availableBytes)
+        || freeBytes > totalBytes
+        || availableBytes > totalBytes) {
+        return usage;
+    }
+    usage.totalBytes = totalBytes;
+    usage.usedBytes = totalBytes - freeBytes;
+    usage.availableBytes = availableBytes;
+    usage.readable = true;
+    return usage;
+}
+
+QVector<MemoryDiskUsage> readMemoryDisks(const QString& mountInfoPath, const QString& tmpPath,
+                                         MemoryDiskUsage& tmpPathUsage, bool& tmpPathReadable,
+                                         bool& readable, bool useKernelMountIds, bool monitorTmpPath)
+{
+    QByteArray contents;
+    QVector<MemoryDiskUsage> usages;
+    readable = false;
+    tmpPathReadable = false;
+    tmpPathUsage = {};
+    if (!readProcFile(mountInfoPath, contents)) {
+        return usages;
+    }
+    readable = true;
+
+    struct MountRecord {
+        std::uint64_t mountId = 0;
+        bool tmpfs = false;
+    };
+    struct VisibleMount {
+        MountRecord record;
+        int descriptor = -1;
+    };
+    QHash<QString, QVector<MountRecord>> mountsByPoint;
+    for (const QByteArray& line : contents.split('\n')) {
+        const qsizetype separator = line.indexOf(" - ");
+        if (separator < 0) {
+            continue;
+        }
+        const QList<QByteArray> mountFields = line.left(separator).split(' ');
+        const QList<QByteArray> filesystemFields = line.mid(separator + 3).simplified().split(' ');
+        if (mountFields.size() <= 4 || filesystemFields.isEmpty()) {
+            continue;
+        }
+        const QString mountPoint = QString::fromLocal8Bit(decodeMountInfoField(mountFields.at(4)));
+        const bool tmpfs = filesystemFields.constFirst() == QByteArrayLiteral("tmpfs");
+        if (mountPoint.isEmpty()) {
+            continue;
+        }
+        std::uint64_t mountId = 0;
+        if (!parseUnsignedCounter(mountFields.constFirst(), mountId)) {
+            continue;
+        }
+        mountsByPoint[mountPoint].push_back(MountRecord{mountId, tmpfs});
+    }
+
+    const auto mostRecentRecord = [](const QVector<MountRecord>& records) -> std::optional<MountRecord> {
+        if (records.isEmpty()) {
+            return std::nullopt;
+        }
+        return *std::max_element(records.cbegin(), records.cend(), [](const MountRecord& left, const MountRecord& right) {
+            return left.mountId < right.mountId;
+        });
+    };
+    const auto visibleMount = [&mountsByPoint, &mostRecentRecord, useKernelMountIds](const QString& mountPoint) -> std::optional<VisibleMount> {
+        const auto found = mountsByPoint.constFind(mountPoint);
+        if (found == mountsByPoint.cend() || found->isEmpty()) {
+            return std::nullopt;
+        }
+        if (!useKernelMountIds) {
+            const std::optional<MountRecord> record = mostRecentRecord(*found);
+            return record.has_value() ? std::optional<VisibleMount>(VisibleMount{*record, -1}) : std::nullopt;
+        }
+        Bytes currentMountId = 0;
+        int descriptor = -1;
+        if (!readMountId(mountPoint, currentMountId, descriptor)) {
+            return std::nullopt;
+        }
+        const auto visible = std::find_if(found->cbegin(), found->cend(), [currentMountId](const MountRecord& record) {
+            return record.mountId == currentMountId;
+        });
+        if (visible == found->cend()) {
+            ::close(descriptor);
+            return std::nullopt;
+        }
+        return VisibleMount{*visible, descriptor};
+    };
+
+    QString tmpCanonicalPath;
+    Bytes tmpPathMountId = 0;
+    int tmpPathDescriptor = -1;
+    if (monitorTmpPath) {
+        if (useKernelMountIds) {
+            if (readMountId(tmpPath, tmpPathMountId, tmpPathDescriptor)) {
+                tmpCanonicalPath = QFileInfo(tmpPath).canonicalFilePath();
+                if (tmpCanonicalPath.isEmpty()) {
+                    ::close(tmpPathDescriptor);
+                    tmpPathDescriptor = -1;
+                }
+            }
+        } else {
+            tmpCanonicalPath = QFileInfo(tmpPath).canonicalFilePath();
+        }
+    }
+    if (!tmpCanonicalPath.isEmpty()) {
+        QString selectedMountPoint;
+        std::optional<MountRecord> selectedMount;
+        for (auto mounts = mountsByPoint.cbegin(); mounts != mountsByPoint.cend(); ++mounts) {
+            if (useKernelMountIds) {
+                const auto matchingMount = std::find_if(mounts->cbegin(), mounts->cend(), [tmpPathMountId](const MountRecord& record) {
+                    return record.mountId == tmpPathMountId;
+                });
+                if (matchingMount != mounts->cend()) {
+                    selectedMountPoint = mounts.key();
+                    selectedMount = *matchingMount;
+                    break;
+                }
+                continue;
+            }
+            const QString mountPoint = mounts.key();
+            const bool pathIsUnderMount = mountPoint == QStringLiteral("/")
+                ? tmpCanonicalPath.startsWith(QLatin1Char('/'))
+                : tmpCanonicalPath == mountPoint || tmpCanonicalPath.startsWith(mountPoint + QLatin1Char('/'));
+            if (!pathIsUnderMount || mountPoint.size() < selectedMountPoint.size()) {
+                continue;
+            }
+            selectedMountPoint = mountPoint;
+            selectedMount = mostRecentRecord(*mounts);
+        }
+        if (monitorTmpPath && selectedMount.has_value()) {
+            tmpPathUsage = readMemoryDiskUsage(QStringLiteral("/tmp"), selectedMountPoint,
+                                               selectedMount->tmpfs, tmpPath, tmpPathDescriptor);
+            tmpPathReadable = true;
+        }
+    }
+    if (tmpPathDescriptor >= 0) {
+        ::close(tmpPathDescriptor);
+    }
+
+    QStringList mountPoints = mountsByPoint.keys();
+    std::sort(mountPoints.begin(), mountPoints.end());
+    for (const QString& mountPoint : mountPoints) {
+        if (monitorTmpPath && mountPoint == tmpPathUsage.filesystemMountPoint) {
+            continue;
+        }
+        const auto records = mountsByPoint.constFind(mountPoint);
+        if (std::none_of(records->cbegin(), records->cend(), [](const MountRecord& record) {
+                return record.tmpfs;
+            })) {
+            continue;
+        }
+        const std::optional<VisibleMount> visible = visibleMount(mountPoint);
+        if (!visible.has_value()) {
+            continue;
+        }
+        if (!visible->record.tmpfs) {
+            if (visible->descriptor >= 0) {
+                ::close(visible->descriptor);
+            }
+            continue;
+        }
+        usages.push_back(readMemoryDiskUsage(mountPoint, mountPoint, true, QString(), visible->descriptor));
+        if (visible->descriptor >= 0) {
+            ::close(visible->descriptor);
+        }
+    }
+    return usages;
 }
 
 bool readSingleValueFile(const QString& path, Bytes& value)
@@ -344,9 +625,27 @@ bool readProcess(const QString& procRoot,
 
     const QString commandPath = procPath + QStringLiteral("/cmdline");
     QByteArray commandContents;
-    if (readProcFile(commandPath, commandContents)) {
-        commandContents.replace('\0', ' ');
-        process.command = QString::fromLocal8Bit(commandContents).simplified();
+    QFile commandFile(commandPath);
+    if (commandFile.open(QIODevice::ReadOnly)) {
+        commandContents = commandFile.read(kMaximumCommandLineBytes + 1);
+        if (commandFile.error() == QFileDevice::NoError) {
+            if (commandContents.size() > kMaximumCommandLineBytes) {
+                commandContents.truncate(kMaximumCommandLineBytes);
+                const qsizetype lastArgumentEnd = commandContents.lastIndexOf('\0');
+                if (lastArgumentEnd > 0) {
+                    commandContents.truncate(lastArgumentEnd);
+                }
+                process.commandTruncated = true;
+            }
+            if (commandContents.endsWith('\0')) {
+                commandContents.chop(1);
+            }
+            commandContents.replace('\0', ' ');
+            process.command = QString::fromLocal8Bit(commandContents);
+            if (process.commandTruncated) {
+                process.command += QStringLiteral(" … [命令行已截断]");
+            }
+        }
     }
     process.executable = QFileInfo(procPath + QStringLiteral("/exe")).symLinkTarget();
     if (process.command.isEmpty()) {
@@ -369,7 +668,7 @@ ZramDevice readZramDevice(const QString& sysBlockRoot, const QString& deviceName
     const QString basePath = QDir(sysBlockRoot).filePath(deviceName);
     ZramDevice device;
     device.name = deviceName;
-    readSingleValueFile(basePath + QStringLiteral("/disksize"), device.diskSizeBytes);
+    device.diskSizeReadable = readSingleValueFile(basePath + QStringLiteral("/disksize"), device.diskSizeBytes);
 
     const QString algorithmText = readTextFile(basePath + QStringLiteral("/comp_algorithm"));
     const qsizetype leftBracket = algorithmText.indexOf('[');
@@ -394,9 +693,8 @@ ZramDevice readZramDevice(const QString& sysBlockRoot, const QString& deviceName
             device.memoryUsedBytes = memoryUsed;
             device.statisticsReadable = true;
         }
-        if (fields.size() > 3) {
-            parseUnsignedCounter(fields.at(3), device.memoryLimitBytes);
-        }
+        device.memoryLimitReadable = fields.size() > 3
+            && parseUnsignedCounter(fields.at(3), device.memoryLimitBytes);
     }
 
     QByteArray ioStat;
@@ -414,9 +712,16 @@ MemorySnapshot MemorySampler::collect()
     return collect(QStringLiteral("/proc"), QStringLiteral("/sys/block"));
 }
 
-MemorySnapshot MemorySampler::collect(const QString& procRoot, const QString& sysBlockRoot)
+MemorySnapshot MemorySampler::collectSystemMemory()
+{
+    return collectSystemMemory(QStringLiteral("/proc"));
+}
+
+MemorySnapshot MemorySampler::collectSystemMemory(const QString& procRoot)
 {
     MemorySnapshot snapshot;
+    snapshot.collectionStartedAt = std::chrono::steady_clock::now();
+    snapshot.collectionBootTimeTicks = bootTimeTicks();
     snapshot.timestamp = QDateTime::currentDateTime();
 
     QByteArray meminfo;
@@ -481,9 +786,37 @@ MemorySnapshot MemorySampler::collect(const QString& procRoot, const QString& sy
     snapshot.memoryPressureReadable = readMemoryPressure(procDirectory.filePath(QStringLiteral("pressure/memory")),
                                                         snapshot.memoryPressureSomeAvg10,
                                                         snapshot.memoryPressureFullAvg10);
+    return snapshot;
+}
+
+QVector<MemoryDiskUsage> MemorySampler::collectMemoryDisks(const QString& mountInfoPath)
+{
+    bool readable = false;
+    MemoryDiskUsage tmpPathUsage;
+    bool tmpPathReadable = false;
+    return readMemoryDisks(mountInfoPath, QStringLiteral("/tmp"), tmpPathUsage, tmpPathReadable, readable,
+                           QDir::cleanPath(mountInfoPath) == QStringLiteral("/proc/self/mountinfo"), false);
+}
+
+QVector<MemoryDiskUsage> MemorySampler::collectMemoryDisks(const QString& mountInfoPath, const QString& tmpPath,
+                                                           MemoryDiskUsage& tmpPathUsage, bool& tmpPathReadable)
+{
+    bool readable = false;
+    return readMemoryDisks(mountInfoPath, tmpPath, tmpPathUsage, tmpPathReadable, readable,
+                           QDir::cleanPath(mountInfoPath) == QStringLiteral("/proc/self/mountinfo"), true);
+}
+
+MemorySnapshot MemorySampler::collect(const QString& procRoot, const QString& sysBlockRoot)
+{
+    MemorySnapshot snapshot = collectSystemMemory(procRoot);
+    const QDir procDirectory(procRoot);
+    snapshot.memoryDisks = readMemoryDisks(procDirectory.filePath(QStringLiteral("self/mountinfo")), QStringLiteral("/tmp"),
+                                           snapshot.tmpPathUsage, snapshot.memoryDiskTmpPathReadable,
+                                           snapshot.memoryDisksReadable,
+                                           QDir::cleanPath(procDirectory.filePath(QStringLiteral("self/mountinfo")))
+                                               == QStringLiteral("/proc/self/mountinfo"), true);
     snapshot.oomKillCountReadable = readOomKillCount(procDirectory.filePath(QStringLiteral("vmstat")), snapshot.oomKillCount);
     const QStringList entries = procDirectory.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
-    snapshot.processes.reserve(entries.size());
     QHash<std::uint64_t, QString> userNameCache;
     for (const QString& entry : entries) {
         bool ok = false;
@@ -514,6 +847,7 @@ MemorySnapshot MemorySampler::collect(const QString& procRoot, const QString& sy
         snapshot.zramDevices.push_back(readZramDevice(sysBlockRoot, entry));
     }
 
+    snapshot.collectionFinishedBootTimeTicks = bootTimeTicks();
     return snapshot;
 }
 

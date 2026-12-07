@@ -1,0 +1,171 @@
+#pragma once
+
+#include <QObject>
+#include <QSettings>
+#include <QTemporaryDir>
+
+#include <memory>
+
+namespace memonitor {
+class MainWindow;
+}
+
+class GuiSmokeTest final : public QObject {
+    Q_OBJECT
+
+private slots:
+    void init();
+    void cleanup();
+    void createsNativeMonitorAndRefreshes();
+    void windowLayoutPersistsAcrossInstances();
+    void refreshIntervalSettingsUseSafeBounds_data();
+    void refreshIntervalSettingsUseSafeBounds();
+    void windowChromeKeepsControlsAndResizeHandlesInPlace();
+    void windowChromeUpdatesMaximizeAndMinimizeState();
+    void windowCloseButtonHidesToTray();
+    void memoryRingsKeepPhysicalAndZramScalesSeparate();
+    void memoryPieHoverTracksPointerAfterLayoutChange();
+    void memoryPieHoverTracksPointerAfterFontChange();
+    void memoryPieChartSupportsKeyboardNavigation();
+    void chartKeyboardTooltipsRespectGeometry_data();
+    void chartKeyboardTooltipsRespectGeometry();
+    void memoryPieLegendIgnoresMissingSamples();
+    void memoryPieLegendAdaptsToLargeFonts_data();
+    void memoryPieLegendAdaptsToLargeFonts();
+    void memoryPieCompactLayoutKeepsFullReadings();
+    void memoryPieOverviewModeKeepsDetailsAccessible();
+    void overviewDetailsKeepLongReadingsReadable();
+    void memoryDiagnosticsDistinguishEstimateSwapAndPressure();
+    void memoryDiskUsageShowsReadableStates();
+    void memoryNoticeUsesIndependentMetricsAndClearsUnreadableData();
+    void memoryNoticeTracksPaletteWhilePaused_data();
+    void memoryNoticeTracksPaletteWhilePaused();
+    void secondaryTextTracksPalette_data();
+    void secondaryTextTracksPalette();
+    void overviewTextTracksFontChanges_data();
+    void overviewTextTracksFontChanges();
+    void overviewFitsDarkAndLightPalettes_data();
+    void overviewFitsDarkAndLightPalettes();
+    void overviewAdaptsToSamplingAndProtectionHistory_data();
+    void overviewAdaptsToSamplingAndProtectionHistory();
+    void processHeaderAdaptsToLargeFonts_data();
+    void processHeaderAdaptsToLargeFonts();
+    void historyTracksTimeFailuresAndPauses();
+    void historyHoverTracksPointerAsSamplesAdvance();
+    void historyHoverTracksPointerAfterResize();
+    void historyHoverTracksPointerAfterFontChange();
+    void historyKeyboardNavigationStartsAtLatestSample();
+    void historyRetainsFiveMinutesAndBoundsSamples();
+    void historyLeavesMissingSamplesUnpainted();
+    void historyLayoutAdaptsToLargeFonts();
+    void historyTimeAxisKeepsFullLabels();
+    void historyPageTracksFontAndSizeChanges_data();
+    void historyPageTracksFontAndSizeChanges();
+    void windowListParserBoundsUntrustedInput();
+    void samplingPauseDiscardsPendingRefreshAndAllowsManualRefresh();
+    void samplingPausedRefreshWaitsForDiscardedSample_data();
+    void samplingPausedRefreshWaitsForDiscardedSample();
+    void samplingStatusDoesNotReinstallPauseIcon();
+    void samplingResumeDiscardsPendingManualRefresh();
+    void historyFitsDarkAndLightPalettes_data();
+    void historyFitsDarkAndLightPalettes();
+    void savedProcessScopeFiltersSnapshotAndKeepsSearch();
+    void filteredAncestorsAppearOnlyForBackgroundHierarchy();
+    void processAccountingSummaryComparesScopesAndSystemUsage();
+    void processTreeDisplaysUnreadableUserIdentity();
+    void processSummaryRowsShowAllUsers();
+    void processSummaryUserTooltipIsBounded();
+    void searchEmptyStateAndKeyboardNavigation();
+    void processEmptyStateTracksFontAndSizeChanges_data();
+    void processEmptyStateTracksFontAndSizeChanges();
+    void processShortcutsIgnoreHiddenRows_data();
+    void processShortcutsIgnoreHiddenRows();
+    void backgroundGroupSearchShowsMembersAndMatchesSummary();
+    void processTreeSearchHandlesDeepChains();
+    void processDetailsPreserveIdentityAndLiteralText();
+    void processDetailsPreserveRawTextAcrossRefresh_data();
+    void processDetailsPreserveRawTextAcrossRefresh();
+    void processDetailsOpenFromTreeAndReleaseWithWindow();
+    void processDetailsScopePreservesReusedPid();
+    void processReadOnlyActionsCaptureIdentity();
+    void processTreeSortIsStableForEqualValues();
+    void processGroupContextMenuProvidesReadOnlyActions();
+    void overviewSidebarStaysVisible();
+    void processDetailsFitDarkAndLightPalettes_data();
+    void processDetailsFitDarkAndLightPalettes();
+    void processDetailsFieldsTrackFontChanges_data();
+    void processDetailsFieldsTrackFontChanges();
+    void dialogButtonCaptionsSurviveAppearanceChanges();
+    void processSelectionSurvivesSearchRefresh();
+    void clearingSearchRestoresExpansionAndScroll();
+    void clearingSearchRestoresExpansionAfterWindowAssociationChanges_data();
+    void clearingSearchRestoresExpansionAfterWindowAssociationChanges();
+    void clearingSearchRestoresNewRowsAndPrunesExitedState();
+    void clearingSearchKeepsCollapsedParentWhenScrollAnchorMoves();
+    void applicationContextMenuTargetsOwner();
+    void processTreeTerminationListsAllDescendants();
+    void trackedWindowOrderIsStable();
+    void terminationSignalsOwnedHelper_data();
+    void terminationSignalsOwnedHelper();
+    void zramRefreshKeepsDeviceSelectionAndClearsEmptySpan();
+    void zramCardsMirrorTableSelectionAfterResize();
+    void zramEmptyStateVisibleInCardView_data();
+    void zramEmptyStateVisibleInCardView();
+    void zramNumericColumnsKeepAlignmentAcrossReadabilityChanges();
+    void zramRowsTrackFontChanges_data();
+    void zramRowsTrackFontChanges();
+    void zramMemoryLimitKeepsIndependentReadability();
+    void zramWriteFailureSummaryKeepsIndependentReadability();
+    void zramCapacityKeepsIndependentReadability();
+    void warningSettingsPersistCancelAndClamp();
+    void availableWarningControlsHaveAccessibleLabels();
+    void protectionSettingsShortcutKeepsProtectionOptIn_data();
+    void protectionSettingsShortcutKeepsProtectionOptIn();
+    void warningSettingsFitSmallWindows_data();
+    void warningSettingsFitSmallWindows();
+    void cancellingAbnormalProtectionConfirmationKeepsSettings();
+    void abnormalProtectionSettingsDiscardPendingSamples_data();
+    void abnormalProtectionSettingsDiscardPendingSamples();
+    void abnormalGrowthProtectionResetsBaselinesAndRejectsStaleSamples();
+    void abnormalGrowthProtectionRecognizesNewProcesses_data();
+    void abnormalGrowthProtectionRecognizesNewProcesses();
+    void abnormalGrowthProtectionRechecksPressureBeforeTermination_data();
+    void abnormalGrowthProtectionRechecksPressureBeforeTermination();
+    void abnormalGrowthProtectionUsesMonotonicTime_data();
+    void abnormalGrowthProtectionUsesMonotonicTime();
+    void abnormalGrowthProtectionExpiresCandidatesMonotonically_data();
+    void abnormalGrowthProtectionExpiresCandidatesMonotonically();
+    void abnormalGrowthProtectionRejectsExpiredSamples_data();
+    void abnormalGrowthProtectionRejectsExpiredSamples();
+    void abnormalGrowthProtectionRejectsSuspendGaps_data();
+    void abnormalGrowthProtectionRejectsSuspendGaps();
+    void abnormalGrowthProtectionRechecksDeadlineBeforeSignal_data();
+    void abnormalGrowthProtectionRechecksDeadlineBeforeSignal();
+    void abnormalGrowthProtectionTerminatesOnlyConfirmedNonRootGrowth();
+    void abnormalProtectionHistoryRetainsRecentAttempts();
+    void abnormalGrowthProtectionRechecksOtherCandidates();
+    void processWarningsSurviveMissingLiveProcessSamples();
+    void warningNotificationsSkipIntrospection();
+    void warningNotificationsUsePlainTextAndRearm();
+    void warningNotificationsRetryAfterTemporaryDeliveryFailure();
+    void windowTitlesAndChildProcessIcons();
+    void approximateProcessValuesRemainVisibleAndSortable();
+    void processWarningsKeepReadableForeground_data();
+    void processWarningsKeepReadableForeground();
+    void windowOwnersWithSharedAppIdRemainIndependent();
+    void windowOwnerAssociationIgnoresSnapshotOrder();
+    void processSelectionSurvivesWindowAssociationChanges();
+    void processExpansionSurvivesWindowAssociationChanges_data();
+    void processExpansionSurvivesWindowAssociationChanges();
+    void inPlaceRefreshRetainsRowsAndInvalidatesExitedIdentities();
+    void scrollingDefersOnlyTheTreeAndAppliesLatestSnapshot();
+    void hiddenWindowDefersDisplayRefreshUntilShown();
+    void largeProcessTreeWarmRefresh_data();
+    void largeProcessTreeWarmRefresh();
+
+private:
+    static void stopAutomaticRefresh(memonitor::MainWindow& window);
+
+    std::unique_ptr<QTemporaryDir> settingsDirectory_;
+    QSettings::Format originalSettingsFormat_ = QSettings::NativeFormat;
+};

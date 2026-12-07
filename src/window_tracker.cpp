@@ -1,5 +1,7 @@
 #include "window_tracker.h"
 
+#include "window_list_parser.h"
+
 #include <QCoreApplication>
 #include <QDBusConnection>
 #include <QDBusError>
@@ -9,9 +11,6 @@
 #include <QDBusVirtualObject>
 #include <QDir>
 #include <QFile>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QLoggingCategory>
 #include <QPointer>
 #include <QTemporaryFile>
@@ -34,10 +33,28 @@ constexpr int kFirstUpdateTimeoutMs = 7000;
 
 Q_LOGGING_CATEGORY(windowTrackerLog, "memonitor.windowtracker")
 
-QString jsonString(const QJsonObject& object, const QString& key)
+bool windowJsonTextWithinLimit(const QString& text)
 {
-    const QJsonValue value = object.value(key);
-    return value.isString() ? value.toString().trimmed() : QString();
+    qsizetype utf8Bytes = 0;
+    for (qsizetype index = 0; index < text.size(); ++index) {
+        const QChar character = text.at(index);
+        qsizetype characterBytes = 0;
+        if (character.isHighSurrogate() && index + 1 < text.size() && text.at(index + 1).isLowSurrogate()) {
+            characterBytes = 4;
+            ++index;
+        } else if (character.unicode() < 0x80) {
+            characterBytes = 1;
+        } else if (character.unicode() < 0x800) {
+            characterBytes = 2;
+        } else {
+            characterBytes = 3;
+        }
+        if (utf8Bytes > kMaximumWindowListJsonBytes - characterBytes) {
+            return false;
+        }
+        utf8Bytes += characterBytes;
+    }
+    return true;
 }
 
 QDBusPendingCallWatcher* sendCall(const QDBusConnection& bus,
@@ -94,54 +111,23 @@ public:
             return false;
         }
 
-        const QJsonDocument document = QJsonDocument::fromJson(message.arguments().constFirst().toString().toUtf8());
-        if (!document.isArray()) {
-            connection.send(message.createErrorReply(QDBusError::InvalidArgs, QStringLiteral("Expected a window array")));
+        const QString jsonText = message.arguments().constFirst().toString();
+        if (!windowJsonTextWithinLimit(jsonText)) {
+            connection.send(message.createErrorReply(QDBusError::LimitsExceeded,
+                                                      QStringLiteral("Window list exceeds the JSON size limit")));
             return true;
         }
 
+        const QByteArray json = jsonText.toUtf8();
         QVector<WindowInfo> windows;
-        const QJsonArray entries = document.array();
-        windows.reserve(entries.size());
-        for (const QJsonValue& entry : entries) {
-            if (!entry.isObject()) {
-                continue;
-            }
-            const QJsonObject object = entry.toObject();
-            bool pidOk = false;
-            const qint64 pid = object.value(QStringLiteral("pid")).toVariant().toLongLong(&pidOk);
-            const QString title = object.value(QStringLiteral("title")).toString().trimmed();
-            if (!pidOk || pid <= 0 || title.isEmpty()) {
-                continue;
-            }
-
-            // appId was the only application identifier in the original
-            // protocol. Prefer the explicit KWin fields, but keep both sides
-            // populated so older consumers and older scripts continue to
-            // group windows in the same way.
-            const QString legacyAppId = jsonString(object, QStringLiteral("appId"));
-            QString resourceClass = jsonString(object, QStringLiteral("resourceClass"));
-            if (resourceClass.isEmpty()) {
-                resourceClass = legacyAppId;
-            }
-            QString appId = legacyAppId;
-            if (appId.isEmpty()) {
-                appId = resourceClass;
-            }
-
-            WindowInfo windowInfo;
-            windowInfo.pid = pid;
-            windowInfo.title = title;
-            windowInfo.appId = appId;
-            windowInfo.resourceName = jsonString(object, QStringLiteral("resourceName"));
-            windowInfo.desktopFileName = jsonString(object, QStringLiteral("desktopFileName"));
-            windowInfo.iconName = jsonString(object, QStringLiteral("iconName"));
-            windowInfo.resourceClass = resourceClass;
-            windows.push_back(std::move(windowInfo));
+        QString error;
+        if (!parseWindowListJson(json, windows, error)) {
+            connection.send(message.createErrorReply(QDBusError::InvalidArgs, error));
+            return true;
         }
 
         if (handler_) {
-            handler_(windows);
+            handler_(std::move(windows));
         }
         if (message.isReplyRequired()) {
             connection.send(message.createReply());
@@ -153,7 +139,7 @@ private:
     WindowTracker::UpdateHandler handler_;
 };
 
-QString windowScript(const QString& serviceName)
+QString windowScript(const QString& serviceName, const QString& receiverPath)
 {
     return QStringLiteral(
         "var stringifyWindowValue = function(value) {\n"
@@ -186,28 +172,28 @@ QString windowScript(const QString& serviceName)
         "    var clients = workspace.windowList();\n"
         "    for (var i = 0; i < clients.length; ++i) {\n"
         "        var window = clients[i];\n"
-        "        if (!window || window.pid <= 0 || window.skipTaskbar || !window.caption) {\n"
+        "        if (!window || window.pid <= 0 || window.skipTaskbar) {\n"
         "            continue;\n"
         "        }\n"
         "        var resourceClass = stringifyWindowValue(window.resourceClass);\n"
         "        var resourceName = stringifyWindowValue(window.resourceName);\n"
         "        var desktopFileName = stringifyWindowValue(window.desktopFileName);\n"
         "        var iconName = readIconName(window);\n"
-        "        windows.push({ pid: window.pid, title: String(window.caption), "
+        "        windows.push({ pid: window.pid, title: stringifyWindowValue(window.caption), "
         "appId: resourceClass, "
         "resourceClass: resourceClass, "
         "resourceName: resourceName, "
         "desktopFileName: desktopFileName, "
         "iconName: iconName });\n"
         "    }\n"
-        "    callDBus(\"%1\", \"/WindowList\", \"org.memonitor.WindowList\", \"update\", JSON.stringify(windows));\n"
+        "    callDBus(\"%1\", \"%2\", \"org.memonitor.WindowList\", \"update\", JSON.stringify(windows));\n"
         "};\n"
         "var publishTimer = new QTimer();\n"
         "publishTimer.interval = 2000;\n"
         "publishTimer.timeout.connect(publishWindows);\n"
         "publishTimer.start();\n"
         "publishWindows();\n")
-        .arg(serviceName);
+        .arg(serviceName, receiverPath);
 }
 
 } // namespace
@@ -245,9 +231,7 @@ WindowTracker::~WindowTracker()
     } else {
         removeScriptFile();
     }
-    if (receiver_ != nullptr) {
-        bus.unregisterObject(QStringLiteral("/WindowList"));
-    }
+    removeReceiver();
     if (serviceRegistered_) {
         bus.unregisterService(serviceName_);
     }
@@ -280,10 +264,15 @@ void WindowTracker::beginSetup()
         serviceRegistered_ = true;
     }
 
-    if (receiver_ == nullptr) {
+    ++attempt_;
+    const quint64 attempt = attempt_;
+    removeReceiver();
+    receiverPath_ = QStringLiteral("/WindowList/x%1")
+                        .arg(QUuid::createUuid().toString(QUuid::Id128));
+    {
         receiver_ = new WindowListReceiver(
-            [this](const QVector<WindowInfo>& windows) {
-                if (stopping_ || !loadRequested_) {
+            [this, attempt](const QVector<WindowInfo>& windows) {
+                if (stopping_ || !loadRequested_ || attempt != attempt_) {
                     return;
                 }
                 updateReceived_ = true;
@@ -295,10 +284,11 @@ void WindowTracker::beginSetup()
                 }
             },
             this);
-        if (!bus.registerVirtualObject(QStringLiteral("/WindowList"), receiver_)) {
+        if (!bus.registerVirtualObject(receiverPath_, receiver_)) {
             qCWarning(windowTrackerLog) << "Could not register the window-list D-Bus object";
             delete receiver_;
             receiver_ = nullptr;
+            receiverPath_.clear();
             bus.unregisterService(serviceName_);
             serviceRegistered_ = false;
             scheduleRetry();
@@ -306,8 +296,6 @@ void WindowTracker::beginSetup()
         }
     }
 
-    ++attempt_;
-    const quint64 attempt = attempt_;
     scriptName_ = QStringLiteral("memonitor-window-provider-p%1-%2")
                       .arg(QCoreApplication::applicationPid())
                       .arg(QUuid::createUuid().toString(QUuid::Id128));
@@ -318,14 +306,16 @@ void WindowTracker::beginSetup()
     scriptFile.setAutoRemove(false);
     if (!scriptFile.open()) {
         qCWarning(windowTrackerLog) << "Could not create the temporary KWin script";
+        removeReceiver();
         scheduleRetry();
         return;
     }
 
-    const QByteArray contents = windowScript(serviceName_).toUtf8();
+    const QByteArray contents = windowScript(serviceName_, receiverPath_).toUtf8();
     if (scriptFile.write(contents) != static_cast<qint64>(contents.size()) || !scriptFile.flush()) {
         qCWarning(windowTrackerLog) << "Could not write the temporary KWin script";
         scriptFile.remove();
+        removeReceiver();
         scheduleRetry();
         return;
     }
@@ -352,7 +342,7 @@ void WindowTracker::beginSetup()
                 const QDBusPendingReply<int> loadReply = *loadWatcher;
                 const QDBusError loadError = loadWatcher->error();
                 loadWatcher->deleteLater();
-                if (!tracker || tracker->stopping_ || attempt != tracker->attempt_) {
+                if (!tracker || tracker->stopping_ || !tracker->loadRequested_ || attempt != tracker->attempt_) {
                     QFile::remove(attemptPath);
                     sendUnload(bus, attemptName, QCoreApplication::instance());
                     return;
@@ -379,7 +369,7 @@ void WindowTracker::beginSetup()
                             const QDBusPendingReply<> runReply = *runWatcher;
                             const QDBusError runError = runWatcher->error();
                             runWatcher->deleteLater();
-                            if (!tracker || tracker->stopping_ || attempt != tracker->attempt_) {
+                            if (!tracker || tracker->stopping_ || !tracker->loadRequested_ || attempt != tracker->attempt_) {
                                 QFile::remove(attemptPath);
                                 sendUnload(bus, attemptName, QCoreApplication::instance());
                                 return;
@@ -422,10 +412,21 @@ void WindowTracker::failSetup(quint64 attempt, const QString& reason)
     scriptLoaded_ = false;
     updateReceived_ = false;
     loadRequested_ = false;
+    removeReceiver();
     if (handler_) {
         handler_({});
     }
     scheduleRetry();
+}
+
+void WindowTracker::removeReceiver()
+{
+    if (receiver_ != nullptr) {
+        QDBusConnection::sessionBus().unregisterObject(receiverPath_);
+        receiver_->deleteLater();
+        receiver_ = nullptr;
+    }
+    receiverPath_.clear();
 }
 
 void WindowTracker::removeScriptFile()
