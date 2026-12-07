@@ -88,9 +88,10 @@ QDBusPendingCallWatcher* sendUnload(const QDBusConnection& bus,
 
 class WindowListReceiver final : public QDBusVirtualObject {
 public:
-    WindowListReceiver(WindowTracker::UpdateHandler handler, QObject* parent)
+    WindowListReceiver(WindowTracker::UpdateHandler handler, std::function<void()> heartbeat, QObject* parent)
         : QDBusVirtualObject(parent)
         , handler_(std::move(handler))
+        , heartbeat_(std::move(heartbeat))
     {
     }
 
@@ -99,13 +100,25 @@ public:
         return QStringLiteral(
             "<node><interface name=\"org.memonitor.WindowList\">"
             "<method name=\"update\"><arg type=\"s\" direction=\"in\"/></method>"
+            "<method name=\"heartbeat\"/>"
             "</interface></node>");
     }
 
     bool handleMessage(const QDBusMessage& message, const QDBusConnection& connection) override
     {
-        if (message.interface() != QString::fromLatin1(kWindowInterface)
-            || message.member() != QStringLiteral("update")
+        if (message.interface() != QString::fromLatin1(kWindowInterface)) {
+            return false;
+        }
+        if (message.member() == QStringLiteral("heartbeat") && message.arguments().isEmpty()) {
+            if (heartbeat_) {
+                heartbeat_();
+            }
+            if (message.isReplyRequired()) {
+                connection.send(message.createReply());
+            }
+            return true;
+        }
+        if (message.member() != QStringLiteral("update")
             || message.arguments().size() != 1
             || !message.arguments().constFirst().canConvert<QString>()) {
             return false;
@@ -137,9 +150,10 @@ public:
 
 private:
     WindowTracker::UpdateHandler handler_;
+    std::function<void()> heartbeat_;
 };
 
-QString windowScript(const QString& serviceName, const QString& receiverPath)
+QString windowScript(const QString& serviceName, const QString& receiverPath, const QString& scriptName)
 {
     return QStringLiteral(
         "var stringifyWindowValue = function(value) {\n"
@@ -167,11 +181,42 @@ QString windowScript(const QString& serviceName, const QString& receiverPath)
         "        return \"\";\n"
         "    }\n"
         "};\n"
+        "var lastPublishedWindows = null;\n"
+        "var publishSequence = 0;\n"
+        "var lastAcknowledgedSequence = 0;\n"
+        "var lastReplyAt = Date.now();\n"
+        "var lastOwnerCheckAt = lastReplyAt;\n"
+        "var replySequence = 0;\n"
+        "var stopping = false;\n"
+        "var acknowledgeReply = function() {\n"
+        "    lastReplyAt = Date.now();\n"
+        "    ++replySequence;\n"
+        "};\n"
+        "var windowFields = [\"pid\", \"title\", \"appId\", \"resourceClass\", \"resourceName\", \"desktopFileName\", \"iconName\"];\n"
         "var publishWindows = function() {\n"
+        "    if (stopping) {\n"
+        "        return;\n"
+        "    }\n"
+        "    var now = Date.now();\n"
+        "    if (now < lastReplyAt || now < lastOwnerCheckAt) {\n"
+        "        lastReplyAt = now;\n"
+        "        lastOwnerCheckAt = now;\n"
+        "    }\n"
+        "    if (now - lastReplyAt >= 7000 && now - lastOwnerCheckAt >= 7000) {\n"
+        "        lastOwnerCheckAt = now;\n"
+        "        var checkedReplySequence = replySequence;\n"
+        "        callDBus(\"org.freedesktop.DBus\", \"/org/freedesktop/DBus\", \"org.freedesktop.DBus\", \"NameHasOwner\", \"%1\", function(owned) {\n"
+        "            if (owned === false && !stopping && replySequence === checkedReplySequence && Date.now() - lastReplyAt >= 7000) {\n"
+        "                stopping = true;\n"
+        "                publishTimer.stop();\n"
+        "                callDBus(\"org.kde.KWin\", \"/Scripting\", \"org.kde.kwin.Scripting\", \"unloadScript\", \"%3\");\n"
+        "            }\n"
+        "        });\n"
+        "    }\n"
         "    var windows = [];\n"
         "    var clients = workspace.windowList();\n"
-        "    for (var i = 0; i < clients.length; ++i) {\n"
-        "        var window = clients[i];\n"
+        "    for (var windowIndex = 0; windowIndex < clients.length; ++windowIndex) {\n"
+        "        var window = clients[windowIndex];\n"
         "        if (!window || window.pid <= 0 || window.skipTaskbar) {\n"
         "            continue;\n"
         "        }\n"
@@ -186,14 +231,35 @@ QString windowScript(const QString& serviceName, const QString& receiverPath)
         "desktopFileName: desktopFileName, "
         "iconName: iconName });\n"
         "    }\n"
-        "    callDBus(\"%1\", \"%2\", \"org.memonitor.WindowList\", \"update\", JSON.stringify(windows));\n"
+        "    var unchanged = lastPublishedWindows !== null && publishSequence === lastAcknowledgedSequence && windows.length === lastPublishedWindows.length;\n"
+        "    for (var windowIndex = 0; unchanged && windowIndex < windows.length; ++windowIndex) {\n"
+        "        for (var fieldIndex = 0; fieldIndex < windowFields.length; ++fieldIndex) {\n"
+        "            var field = windowFields[fieldIndex];\n"
+        "            if (windows[windowIndex][field] !== lastPublishedWindows[windowIndex][field]) {\n"
+        "                unchanged = false;\n"
+        "                break;\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    if (unchanged) {\n"
+        "        callDBus(\"%1\", \"%2\", \"org.memonitor.WindowList\", \"heartbeat\", acknowledgeReply);\n"
+        "        return;\n"
+        "    }\n"
+        "    var sequence = ++publishSequence;\n"
+        "    callDBus(\"%1\", \"%2\", \"org.memonitor.WindowList\", \"update\", JSON.stringify(windows), function() {\n"
+        "        acknowledgeReply();\n"
+        "        if (sequence > lastAcknowledgedSequence) {\n"
+        "            lastAcknowledgedSequence = sequence;\n"
+        "            lastPublishedWindows = windows;\n"
+        "        }\n"
+        "    });\n"
         "};\n"
         "var publishTimer = new QTimer();\n"
         "publishTimer.interval = 2000;\n"
         "publishTimer.timeout.connect(publishWindows);\n"
         "publishTimer.start();\n"
         "publishWindows();\n")
-        .arg(serviceName, receiverPath);
+        .arg(serviceName, receiverPath, scriptName);
 }
 
 } // namespace
@@ -283,6 +349,11 @@ void WindowTracker::beginSetup()
                     handler_(windows);
                 }
             },
+            [this, attempt]() {
+                if (!stopping_ && loadRequested_ && attempt == attempt_ && updateReceived_ && scriptLoaded_) {
+                    updateTimer_->start(kFirstUpdateTimeoutMs);
+                }
+            },
             this);
         if (!bus.registerVirtualObject(receiverPath_, receiver_)) {
             qCWarning(windowTrackerLog) << "Could not register the window-list D-Bus object";
@@ -311,7 +382,7 @@ void WindowTracker::beginSetup()
         return;
     }
 
-    const QByteArray contents = windowScript(serviceName_, receiverPath_).toUtf8();
+    const QByteArray contents = windowScript(serviceName_, receiverPath_, scriptName_).toUtf8();
     if (scriptFile.write(contents) != static_cast<qint64>(contents.size()) || !scriptFile.flush()) {
         qCWarning(windowTrackerLog) << "Could not write the temporary KWin script";
         scriptFile.remove();

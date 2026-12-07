@@ -94,12 +94,30 @@ QString stringValueFromLine(const QByteArray& line)
 
 bool readProcFile(const QString& path, QByteArray& contents)
 {
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) {
+    const QByteArray nativePath = QFile::encodeName(path);
+    int descriptor = -1;
+    do {
+        descriptor = ::open(nativePath.constData(), O_RDONLY | O_CLOEXEC);
+    } while (descriptor < 0 && errno == EINTR);
+    if (descriptor < 0) {
         return false;
     }
-    contents = file.readAll();
-    return file.error() == QFileDevice::NoError;
+
+    contents.clear();
+    char buffer[16384];
+    while (true) {
+        const ssize_t bytesRead = ::read(descriptor, buffer, sizeof(buffer));
+        if (bytesRead > 0) {
+            contents.append(buffer, static_cast<qsizetype>(bytesRead));
+        } else if (bytesRead == 0) {
+            ::close(descriptor);
+            return true;
+        } else if (errno != EINTR) {
+            ::close(descriptor);
+            contents.clear();
+            return false;
+        }
+    }
 }
 
 QByteArray decodeMountInfoField(const QByteArray& encoded)
@@ -525,6 +543,9 @@ void readMetricLines(const QByteArray& contents, ProcessMetrics& metrics)
         }
 
         const QByteArray key = line.left(colon).trimmed();
+        if (key != "Rss" && key != "Pss" && key != "Swap" && key != "SwapPss") {
+            continue;
+        }
         Bytes value = 0;
         if (!parseBytesFromLine(line, value)) {
             continue;
@@ -740,6 +761,10 @@ MemorySnapshot MemorySampler::collectSystemMemory(const QString& procRoot)
             }
 
             const QByteArray key = line.left(colon).trimmed();
+            if (key != "MemTotal" && key != "MemAvailable" && key != "MemFree"
+                && key != "SwapTotal" && key != "SwapFree") {
+                continue;
+            }
             Bytes value = 0;
             if (!parseBytesFromLine(line, value)) {
                 continue;

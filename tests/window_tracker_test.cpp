@@ -42,6 +42,7 @@ struct ScriptRequest {
     QString filePath;
     QByteArray source;
     WindowUpdateEndpoint endpoint;
+    WindowUpdateEndpoint heartbeatEndpoint;
     QDBusMessage loadMessage;
     QDBusMessage runMessage;
     bool loadReplied = false;
@@ -103,7 +104,8 @@ public:
                 if (scriptFile.open(QIODevice::ReadOnly)) {
                     script.source = scriptFile.readAll();
                 }
-                if (!readEndpoint(QString::fromUtf8(script.source), script.endpoint)) {
+                if (!readEndpoint(QString::fromUtf8(script.source), QStringLiteral("update"), script.endpoint)
+                    || !readEndpoint(QString::fromUtf8(script.source), QStringLiteral("heartbeat"), script.heartbeatEndpoint)) {
                     error = QStringLiteral("Could not extract the actual script callback endpoint");
                     connection.send(message.createErrorReply(QDBusError::InvalidArgs, error));
                     return true;
@@ -164,17 +166,31 @@ public:
 
     QDBusPendingCall publish(qsizetype index, const QString& title)
     {
-        const WindowUpdateEndpoint& endpoint = scripts.at(index).endpoint;
         QJsonObject window;
         window.insert(QStringLiteral("pid"), 12345);
         window.insert(QStringLiteral("title"), title);
         window.insert(QStringLiteral("appId"), QStringLiteral("window-tracker-fixture"));
         const QJsonArray windows{window};
+        return publishJson(index, QString::fromUtf8(QJsonDocument(windows).toJson(QJsonDocument::Compact)));
+    }
+
+    QDBusPendingCall publishJson(qsizetype index, const QString& json)
+    {
+        const WindowUpdateEndpoint& endpoint = scripts.at(index).endpoint;
         QVariantList arguments = endpoint.arguments;
-        arguments.push_back(QString::fromUtf8(QJsonDocument(windows).toJson(QJsonDocument::Compact)));
+        arguments.push_back(json);
         QDBusMessage message = QDBusMessage::createMethodCall(endpoint.service, endpoint.path,
                                                              endpoint.interface, endpoint.method);
         message.setArguments(arguments);
+        return bus_.asyncCall(message, 1000);
+    }
+
+    QDBusPendingCall heartbeat(qsizetype index)
+    {
+        const WindowUpdateEndpoint& endpoint = scripts.at(index).heartbeatEndpoint;
+        QDBusMessage message = QDBusMessage::createMethodCall(endpoint.service, endpoint.path,
+                                                             endpoint.interface, endpoint.method);
+        message.setArguments(endpoint.arguments);
         return bus_.asyncCall(message, 1000);
     }
 
@@ -185,17 +201,17 @@ public:
     bool delayNextRun = false;
 
 private:
-    static bool readEndpoint(const QString& script, WindowUpdateEndpoint& endpoint)
+    static bool readEndpoint(const QString& script, const QString& method, WindowUpdateEndpoint& endpoint)
     {
         const QRegularExpression callback(QStringLiteral(
-            "callDBus\\s*\\(\\s*((?:\"(?:\\\\.|[^\"\\\\])*\"\\s*,\\s*)+)"
-            "JSON\\.stringify\\(windows\\)"));
+            "callDBus\\s*\\(\\s*((?:\"(?:\\\\.|[^\"\\\\])*\"\\s*,\\s*){3}\"%1\")\\s*%2")
+                .arg(QRegularExpression::escape(method), method == QStringLiteral("update")
+                    ? QStringLiteral(",\\s*JSON\\.stringify\\(windows\\)") : QStringLiteral(",\\s*acknowledgeReply\\s*\\)")));
         const QRegularExpressionMatch match = callback.match(script);
         if (!match.hasMatch()) {
             return false;
         }
-        QString encodedArguments = match.captured(1).trimmed();
-        encodedArguments.chop(1);
+        const QString encodedArguments = match.captured(1).trimmed();
         const QJsonDocument decoded = QJsonDocument::fromJson(
             QByteArray("[") + encodedArguments.toUtf8() + QByteArray("]"));
         if (!decoded.isArray() || decoded.array().size() < 4) {
@@ -283,6 +299,63 @@ private slots:
         QVERIFY(script.contains("title: stringifyWindowValue(window.caption)"));
     }
 
+    void heartbeatsKeepAcceptedWindowsWithoutDispatchingUpdates()
+    {
+        QVector<QVector<memonitor::WindowInfo>> updates;
+        memonitor::WindowTracker tracker([&updates](QVector<memonitor::WindowInfo> windows) {
+            updates.push_back(std::move(windows));
+        });
+        QVERIFY(QTest::qWaitFor([this]() { return kwin_->scripts.size() == 1; }, 1000));
+        QVERIFY2(kwin_->error.isEmpty(), qPrintable(kwin_->error));
+        QVERIFY(QTest::qWaitFor([&tracker]() { return tracker.scriptLoaded_; }, 1000));
+
+        tracker.updateTimer_->start(2000);
+        QDBusPendingCallWatcher initialHeartbeat(kwin_->heartbeat(0));
+        QVERIFY(QTest::qWaitFor([&initialHeartbeat]() { return initialHeartbeat.isFinished(); }, 1000));
+        QVERIFY(!initialHeartbeat.isError());
+        QCOMPARE(tracker.updateTimer_->interval(), 2000);
+        QVERIFY(!tracker.updateReceived_);
+        QVERIFY(!tracker.isAvailable());
+        QVERIFY(updates.isEmpty());
+
+        QDBusPendingCallWatcher invalidUpdate(kwin_->publishJson(0, QStringLiteral("{")));
+        QVERIFY(QTest::qWaitFor([&invalidUpdate]() { return invalidUpdate.isFinished(); }, 1000));
+        QVERIFY(invalidUpdate.isError());
+        QCOMPARE(tracker.updateTimer_->interval(), 2000);
+        QVERIFY(!tracker.updateReceived_);
+        QVERIFY(!tracker.isAvailable());
+        QVERIFY(updates.isEmpty());
+
+        QDBusPendingCallWatcher firstUpdate(kwin_->publish(0, QStringLiteral("first accepted window")));
+        QVERIFY(QTest::qWaitFor([&firstUpdate]() { return firstUpdate.isFinished(); }, 1000));
+        QVERIFY(!firstUpdate.isError());
+        QCOMPARE(updates.size(), qsizetype(1));
+        QVERIFY(tracker.isAvailable());
+        for (int heartbeatIndex = 0; heartbeatIndex < 3; ++heartbeatIndex) {
+            tracker.updateTimer_->start(500);
+            QDBusPendingCallWatcher heartbeat(kwin_->heartbeat(0));
+            QVERIFY(QTest::qWaitFor([&heartbeat]() { return heartbeat.isFinished(); }, 1000));
+            QVERIFY(!heartbeat.isError());
+            QVERIFY(tracker.updateTimer_->remainingTime() > 1000);
+            QCOMPARE(updates.size(), qsizetype(1));
+            QCOMPARE(updates.constFirst().constFirst().title, QStringLiteral("first accepted window"));
+            QVERIFY(tracker.isAvailable());
+        }
+
+        QDBusPendingCallWatcher changedUpdate(kwin_->publish(0, QStringLiteral("changed window")));
+        QVERIFY(QTest::qWaitFor([&changedUpdate]() { return changedUpdate.isFinished(); }, 1000));
+        QVERIFY(!changedUpdate.isError());
+        QCOMPARE(updates.size(), qsizetype(2));
+        QCOMPARE(updates.constLast().constFirst().title, QStringLiteral("changed window"));
+
+        tracker.updateTimer_->start(0);
+        QVERIFY(QTest::qWaitFor([&tracker]() { return !tracker.loadRequested_; }, 1000));
+        tracker.retryTimer_->stop();
+        QVERIFY(!tracker.isAvailable());
+        QCOMPARE(updates.size(), qsizetype(3));
+        QVERIFY(updates.constLast().isEmpty());
+    }
+
     void previousAttemptUpdatesCannotRestoreFailedTracking()
     {
         QVector<QVector<memonitor::WindowInfo>> updates;
@@ -310,6 +383,12 @@ private slots:
 
         QDBusPendingCallWatcher staleUpdate(kwin_->publish(0, QStringLiteral("stale first attempt")));
         QVERIFY(QTest::qWaitFor([&staleUpdate]() { return staleUpdate.isFinished(); }, 1000));
+        QCOMPARE(updates.size(), qsizetype(2));
+        QVERIFY(!tracker.updateReceived_);
+        QVERIFY(!tracker.isAvailable());
+
+        QDBusPendingCallWatcher staleHeartbeat(kwin_->heartbeat(0));
+        QVERIFY(QTest::qWaitFor([&staleHeartbeat]() { return staleHeartbeat.isFinished(); }, 1000));
         QCOMPARE(updates.size(), qsizetype(2));
         QVERIFY(!tracker.updateReceived_);
         QVERIFY(!tracker.isAvailable());

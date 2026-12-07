@@ -55,6 +55,9 @@ class MemorySamplerTest final : public QObject {
 private slots:
     void parsesProcAndZram();
     void refreshesSystemMemoryWithoutEnumeratingProcesses();
+    void readsProcFilesAcrossBufferBoundaries();
+    void readsProcFilesAfterShortReads();
+    void rejectsUnreadableProcFileWithoutLeakingDescriptors();
     void readsTmpfsUsageFromMountInfo();
     void fallsBackToStatusMetrics();
     void fallsBackForMissingSwapPss();
@@ -217,6 +220,97 @@ void MemorySamplerTest::parsesProcAndZram()
     QCOMPARE(zram.memoryLimitBytes, std::uint64_t(0));
     QCOMPARE(zram.failedWrites, std::uint64_t(7));
     QVERIFY(zram.ioStatisticsReadable);
+}
+
+void MemorySamplerTest::readsProcFilesAcrossBufferBoundaries()
+{
+    QTemporaryDir temporaryDirectory;
+    QVERIFY(temporaryDirectory.isValid());
+    const QByteArray padding = QByteArray("Ignored: ") + QByteArray(20000, '7') + " kB\n";
+    createProcRoot(temporaryDirectory,
+                   padding + "MemTotal: 4096 kB\nMemAvailable: 1024 kB\nMemFree: 512 kB\n"
+                       + padding + "SwapTotal: 2048 kB\nSwapFree: 1536 kB\n");
+    const QString procRoot = temporaryDirectory.filePath(QStringLiteral("proc"));
+    writeFile(procRoot + QStringLiteral("/42/stat"), processStat(42, "worker", 4200));
+    writeFile(procRoot + QStringLiteral("/42/status"),
+              padding + "Name: worker\nUid: 1000 1000 1000 1000\nVmRSS: 300 kB\nVmSwap: 120 kB\n");
+    writeFile(procRoot + QStringLiteral("/42/smaps_rollup"),
+              padding + "Rss: 300 kB\nPss: 200 kB\n" + padding + "Swap: 120 kB\nSwapPss: 80 kB\n");
+
+    const auto snapshot = memonitor::MemorySampler::collect(
+        procRoot, temporaryDirectory.filePath(QStringLiteral("sys/block")));
+    QVERIFY(snapshot.memoryInfoComplete);
+    QCOMPARE(snapshot.memoryAvailableBytes, std::uint64_t(1024U * 1024U));
+    QVERIFY(snapshot.swapInfoComplete);
+    QCOMPARE(snapshot.swapFreeBytes, std::uint64_t(1536U * 1024U));
+    QCOMPARE(snapshot.processes.size(), 1);
+    QCOMPARE(snapshot.processes.constFirst().pssBytes, std::uint64_t(200U * 1024U));
+    QCOMPARE(snapshot.processes.constFirst().swapPssBytes, std::uint64_t(80U * 1024U));
+    QVERIFY(snapshot.processes.constFirst().pssExact);
+    QVERIFY(snapshot.processes.constFirst().swapPssExact);
+}
+
+void MemorySamplerTest::readsProcFilesAfterShortReads()
+{
+    QTemporaryDir temporaryDirectory;
+    QVERIFY(temporaryDirectory.isValid());
+    const QString procRoot = temporaryDirectory.filePath(QStringLiteral("proc"));
+    QVERIFY(QDir().mkpath(procRoot));
+    const QByteArray meminfoPath = QFile::encodeName(procRoot + QStringLiteral("/meminfo"));
+    QCOMPARE(::mkfifo(meminfoPath.constData(), S_IRUSR | S_IWUSR), 0);
+
+    bool writeSucceeded = false;
+    std::jthread writer([&](std::stop_token stopToken) {
+        int descriptor = -1;
+        while (!stopToken.stop_requested()) {
+            descriptor = ::open(meminfoPath.constData(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+            if (descriptor >= 0) {
+                break;
+            }
+            if (errno != ENXIO && errno != EINTR) {
+                return;
+            }
+            std::this_thread::yield();
+        }
+        if (descriptor < 0) {
+            return;
+        }
+        constexpr char first[] = "MemTotal: 4096 kB\nMemAvailable:";
+        constexpr char second[] = " 1024 kB\nSwapTotal: 2048 kB\nSwapFree: 1536 kB\n";
+        const ssize_t firstWritten = ::write(descriptor, first, sizeof(first) - 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const ssize_t secondWritten = ::write(descriptor, second, sizeof(second) - 1);
+        writeSucceeded = firstWritten == static_cast<ssize_t>(sizeof(first) - 1)
+            && secondWritten == static_cast<ssize_t>(sizeof(second) - 1);
+        ::close(descriptor);
+    });
+    const auto snapshot = memonitor::MemorySampler::collectSystemMemory(procRoot);
+    writer.request_stop();
+    writer.join();
+
+    QVERIFY(writeSucceeded);
+    QVERIFY(snapshot.memoryInfoComplete);
+    QCOMPARE(snapshot.memoryAvailableBytes, std::uint64_t(1024U * 1024U));
+    QVERIFY(snapshot.swapInfoComplete);
+    QCOMPARE(snapshot.swapFreeBytes, std::uint64_t(1536U * 1024U));
+}
+
+void MemorySamplerTest::rejectsUnreadableProcFileWithoutLeakingDescriptors()
+{
+    QTemporaryDir temporaryDirectory;
+    QVERIFY(temporaryDirectory.isValid());
+    const QString procRoot = temporaryDirectory.filePath(QStringLiteral("proc"));
+    QVERIFY(QDir().mkpath(procRoot + QStringLiteral("/meminfo")));
+    const auto descriptorCount = []() {
+        return QDir(QStringLiteral("/proc/self/fd")).entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size();
+    };
+    const qsizetype before = descriptorCount();
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        const auto snapshot = memonitor::MemorySampler::collectSystemMemory(procRoot);
+        QVERIFY(!snapshot.memoryInfoReadable);
+        QVERIFY(!snapshot.memoryInfoComplete);
+    }
+    QCOMPARE(descriptorCount(), before);
 }
 
 void MemorySamplerTest::refreshesSystemMemoryWithoutEnumeratingProcesses()

@@ -60,6 +60,13 @@ target_link_libraries(memonitor PRIVATE
 include(CTest)
 if(BUILD_TESTING)
     find_package(Qt6 REQUIRED COMPONENTS Test)
+    find_program(NODE_EXECUTABLE node)
+    if(NODE_EXECUTABLE)
+        add_test(NAME memonitor.window_script
+            COMMAND ${NODE_EXECUTABLE} --max-old-space-size=64 ${CMAKE_CURRENT_SOURCE_DIR}/tests/window_script_test.mjs
+        )
+        set_tests_properties(memonitor.window_script PROPERTIES TIMEOUT 10)
+    endif()
 
     qt_add_executable(memonitor_tests
         tests/memory_sampler_test.cpp
