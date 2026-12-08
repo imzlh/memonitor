@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(memonitor VERSION 0.2.0 LANGUAGES CXX)
+project(memonitor VERSION 0.3.0 LANGUAGES CXX)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "MemMonitor requires Linux /proc and /sys interfaces.")
@@ -13,10 +13,24 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTOUIC ON)
 set(CMAKE_AUTORCC ON)
 
-find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Concurrent DBus)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Concurrent DBus Quick)
+include(GNUInstallDirs)
+
+add_library(memonitor_gui_backend MODULE src/gui_backend_module.cpp)
+target_link_libraries(memonitor_gui_backend PRIVATE Qt6::Quick)
+set_target_properties(memonitor_gui_backend PROPERTIES
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+)
+file(RELATIVE_PATH MEMONITOR_GUI_BACKEND_RELATIVE_PATH
+    "${CMAKE_INSTALL_FULL_BINDIR}"
+    "${CMAKE_INSTALL_FULL_LIBDIR}/memonitor/${CMAKE_SHARED_MODULE_PREFIX}memonitor_gui_backend${CMAKE_SHARED_MODULE_SUFFIX}"
+)
 
 qt_add_executable(memonitor
     src/main.cpp
+    src/gui_backend.cpp
+    src/gui_backend.h
     src/snapshot_dump.cpp
     src/snapshot_dump.h
     src/memory_sampler.cpp
@@ -50,6 +64,10 @@ target_compile_options(memonitor PRIVATE
 )
 
 target_compile_definitions(memonitor PRIVATE MEMONITOR_VERSION="${PROJECT_VERSION}")
+set_source_files_properties(src/gui_backend.cpp PROPERTIES
+    COMPILE_DEFINITIONS "MEMONITOR_GUI_BACKEND_RELATIVE_PATH=\"${MEMONITOR_GUI_BACKEND_RELATIVE_PATH}\""
+)
+add_dependencies(memonitor memonitor_gui_backend)
 
 target_link_libraries(memonitor PRIVATE
     Qt6::Widgets
@@ -60,6 +78,28 @@ target_link_libraries(memonitor PRIVATE
 include(CTest)
 if(BUILD_TESTING)
     find_package(Qt6 REQUIRED COMPONENTS Test)
+    add_library(memonitor_gui_backend_fixture MODULE tests/gui_backend_fixture.cpp)
+    target_link_libraries(memonitor_gui_backend_fixture PRIVATE Qt6::Core)
+    set_target_properties(memonitor_gui_backend_fixture PROPERTIES
+        OUTPUT_NAME memonitor_gui_backend
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/backend-tests"
+    )
+    qt_add_executable(memonitor_gui_backend_tests
+        tests/gui_backend_test.cpp
+        src/gui_backend.cpp
+        src/gui_backend.h
+    )
+    target_include_directories(memonitor_gui_backend_tests PRIVATE src)
+    target_link_libraries(memonitor_gui_backend_tests PRIVATE Qt6::Core Qt6::Test)
+    target_compile_definitions(memonitor_gui_backend_tests PRIVATE
+        MEMONITOR_BACKEND_TEST_RELATIVE_PATH="${MEMONITOR_GUI_BACKEND_RELATIVE_PATH}"
+    )
+    set_target_properties(memonitor_gui_backend_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/backend-tests"
+    )
+    add_dependencies(memonitor_gui_backend_tests memonitor_gui_backend_fixture)
+    add_test(NAME memonitor.gui_backend COMMAND memonitor_gui_backend_tests)
+    set_tests_properties(memonitor.gui_backend PROPERTIES TIMEOUT 15)
     find_program(NODE_EXECUTABLE node)
     if(NODE_EXECUTABLE)
         add_test(NAME memonitor.window_script
@@ -180,10 +220,11 @@ if(BUILD_TESTING)
     endif()
 endif()
 
-include(GNUInstallDirs)
 install(TARGETS memonitor RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(TARGETS memonitor_gui_backend LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/memonitor)
 install(FILES packaging/memonitor.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
-install(FILES README.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(FILES README.md AGENTS.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(FILES docs/user-guide.md docs/development.md DESTINATION ${CMAKE_INSTALL_DOCDIR}/docs)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(CPACK_GENERATOR "DEB")

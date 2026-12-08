@@ -64,6 +64,8 @@ private slots:
     void preservesSwapPssWithoutPss();
     void preservesCommandLineWhitespace_data();
     void preservesCommandLineWhitespace();
+    void readsCommandLineAfterShortReads();
+    void boundsOversizedCommandLine_data();
     void boundsOversizedCommandLine();
     void parsesMemoryByteCounts_data();
     void parsesMemoryByteCounts();
@@ -611,23 +613,91 @@ void MemorySamplerTest::preservesCommandLineWhitespace()
     QCOMPARE(snapshot.processes.constFirst().command, expectedCommand);
 }
 
+void MemorySamplerTest::readsCommandLineAfterShortReads()
+{
+    QTemporaryDir temporaryDirectory;
+    QVERIFY(temporaryDirectory.isValid());
+    createProcRoot(temporaryDirectory, "MemTotal: 4096 kB\nMemAvailable: 1024 kB\n");
+    const QString procRoot = temporaryDirectory.filePath(QStringLiteral("proc"));
+    writeFile(procRoot + QStringLiteral("/42/stat"), processStat(42, "command-fixture", 4200));
+    writeFile(procRoot + QStringLiteral("/42/status"), "Name: command-fixture\nVmRSS: 2 kB\n");
+    const QByteArray commandPath = QFile::encodeName(procRoot + QStringLiteral("/42/cmdline"));
+    QCOMPARE(::mkfifo(commandPath.constData(), S_IRUSR | S_IWUSR), 0);
+
+    bool writeSucceeded = false;
+    std::jthread writer([&](std::stop_token stopToken) {
+        int descriptor = -1;
+        while (!stopToken.stop_requested()) {
+            descriptor = ::open(commandPath.constData(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+            if (descriptor >= 0) {
+                break;
+            }
+            if (errno != ENXIO && errno != EINTR) {
+                return;
+            }
+            std::this_thread::yield();
+        }
+        if (descriptor < 0) {
+            return;
+        }
+        constexpr char first[] = "alpha\0two ";
+        constexpr char second[] = " spaces\0tail";
+        const ssize_t firstWritten = ::write(descriptor, first, sizeof(first) - 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const ssize_t secondWritten = ::write(descriptor, second, sizeof(second));
+        writeSucceeded = firstWritten == static_cast<ssize_t>(sizeof(first) - 1)
+            && secondWritten == static_cast<ssize_t>(sizeof(second));
+        ::close(descriptor);
+    });
+    const auto snapshot = memonitor::MemorySampler::collect(
+        procRoot, temporaryDirectory.filePath(QStringLiteral("sys/block")));
+    writer.request_stop();
+    writer.join();
+
+    QVERIFY(writeSucceeded);
+    QCOMPARE(snapshot.processes.size(), 1);
+    QCOMPARE(snapshot.processes.constFirst().command, QStringLiteral("alpha two  spaces tail"));
+    QVERIFY(!snapshot.processes.constFirst().commandTruncated);
+}
+
+void MemorySamplerTest::boundsOversizedCommandLine_data()
+{
+    QTest::addColumn<QByteArray>("commandLine");
+    QTest::addColumn<QString>("expectedCommand");
+    QTest::addColumn<bool>("truncated");
+    const QString marker = QStringLiteral(" … [命令行已截断]");
+    const QByteArray completeArguments = QByteArrayLiteral("alpha\0") + QByteArray(4089, 'x') + '\0';
+    const QString completeCommand = QStringLiteral("alpha ") + QString(4089, QLatin1Char('x'));
+    QTest::newRow("single-argument-exact-limit") << QByteArray(4096, 'x')
+                                                << QString(4096, QLatin1Char('x')) << false;
+    QTest::newRow("single-argument-one-over-limit") << QByteArray(4097, 'x')
+                                                   << QString(4096, QLatin1Char('x')) + marker << true;
+    QTest::newRow("terminated-arguments-exact-limit") << completeArguments << completeCommand << false;
+    QTest::newRow("terminator-one-over-limit") << QByteArrayLiteral("alpha\0") + QByteArray(4090, 'x') + '\0'
+                                               << QStringLiteral("alpha") + marker << true;
+    QTest::newRow("complete-argument-at-limit") << completeArguments + 'y' << completeCommand + marker << true;
+    QTest::newRow("oversized") << QByteArray(8192, 'x') << QString(4096, QLatin1Char('x')) + marker << true;
+}
+
 void MemorySamplerTest::boundsOversizedCommandLine()
 {
+    QFETCH(QByteArray, commandLine);
+    QFETCH(QString, expectedCommand);
+    QFETCH(bool, truncated);
     QTemporaryDir temporaryDirectory;
     QVERIFY(temporaryDirectory.isValid());
     createProcRoot(temporaryDirectory, QByteArrayLiteral("MemTotal: 4096 kB\nMemAvailable: 1024 kB\n"));
     const QString procRoot = temporaryDirectory.filePath(QStringLiteral("proc"));
     writeFile(procRoot + QStringLiteral("/42/stat"), processStat(42, "command-fixture", 4200));
     writeFile(procRoot + QStringLiteral("/42/status"), QByteArrayLiteral("Name: command-fixture\nVmRSS: 2 kB\n"));
-    writeFile(procRoot + QStringLiteral("/42/cmdline"), QByteArray(8192, 'x'));
+    writeFile(procRoot + QStringLiteral("/42/cmdline"), commandLine);
 
     const auto snapshot = memonitor::MemorySampler::collect(
         procRoot, temporaryDirectory.filePath(QStringLiteral("sys/block")));
     QCOMPARE(snapshot.processes.size(), 1);
     const memonitor::ProcessMemory& process = snapshot.processes.constFirst();
-    QVERIFY(process.commandTruncated);
-    QVERIFY(process.command.size() <= 4096 + QStringLiteral(" … [命令行已截断]").size());
-    QVERIFY(process.command.endsWith(QStringLiteral(" … [命令行已截断]")));
+    QCOMPARE(process.commandTruncated, truncated);
+    QCOMPARE(process.command, expectedCommand);
 }
 
 void MemorySamplerTest::parsesMemoryByteCounts_data()

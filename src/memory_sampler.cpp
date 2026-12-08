@@ -92,7 +92,9 @@ QString stringValueFromLine(const QByteArray& line)
     return colon < 0 ? QString() : QString::fromLocal8Bit(line.mid(colon + 1).trimmed());
 }
 
-bool readProcFile(const QString& path, QByteArray& contents)
+bool readProcFile(const QString& path,
+                  QByteArray& contents,
+                  std::optional<qsizetype> maximumBytes = std::nullopt)
 {
     const QByteArray nativePath = QFile::encodeName(path);
     int descriptor = -1;
@@ -106,7 +108,16 @@ bool readProcFile(const QString& path, QByteArray& contents)
     contents.clear();
     char buffer[16384];
     while (true) {
-        const ssize_t bytesRead = ::read(descriptor, buffer, sizeof(buffer));
+        std::size_t bytesToRead = sizeof(buffer);
+        if (maximumBytes) {
+            const qsizetype remaining = *maximumBytes - contents.size();
+            if (remaining <= 0) {
+                ::close(descriptor);
+                return true;
+            }
+            bytesToRead = static_cast<std::size_t>(std::min(remaining, static_cast<qsizetype>(sizeof(buffer))));
+        }
+        const ssize_t bytesRead = ::read(descriptor, buffer, bytesToRead);
         if (bytesRead > 0) {
             contents.append(buffer, static_cast<qsizetype>(bytesRead));
         } else if (bytesRead == 0) {
@@ -646,26 +657,22 @@ bool readProcess(const QString& procRoot,
 
     const QString commandPath = procPath + QStringLiteral("/cmdline");
     QByteArray commandContents;
-    QFile commandFile(commandPath);
-    if (commandFile.open(QIODevice::ReadOnly)) {
-        commandContents = commandFile.read(kMaximumCommandLineBytes + 1);
-        if (commandFile.error() == QFileDevice::NoError) {
-            if (commandContents.size() > kMaximumCommandLineBytes) {
-                commandContents.truncate(kMaximumCommandLineBytes);
-                const qsizetype lastArgumentEnd = commandContents.lastIndexOf('\0');
-                if (lastArgumentEnd > 0) {
-                    commandContents.truncate(lastArgumentEnd);
-                }
-                process.commandTruncated = true;
+    if (readProcFile(commandPath, commandContents, kMaximumCommandLineBytes + 1)) {
+        if (commandContents.size() > kMaximumCommandLineBytes) {
+            commandContents.truncate(kMaximumCommandLineBytes);
+            const qsizetype lastArgumentEnd = commandContents.lastIndexOf('\0');
+            if (lastArgumentEnd > 0) {
+                commandContents.truncate(lastArgumentEnd);
             }
-            if (commandContents.endsWith('\0')) {
-                commandContents.chop(1);
-            }
-            commandContents.replace('\0', ' ');
-            process.command = QString::fromLocal8Bit(commandContents);
-            if (process.commandTruncated) {
-                process.command += QStringLiteral(" … [命令行已截断]");
-            }
+            process.commandTruncated = true;
+        }
+        if (commandContents.endsWith('\0')) {
+            commandContents.chop(1);
+        }
+        commandContents.replace('\0', ' ');
+        process.command = QString::fromLocal8Bit(commandContents);
+        if (process.commandTruncated) {
+            process.command += QStringLiteral(" … [命令行已截断]");
         }
     }
     process.executable = QFileInfo(procPath + QStringLiteral("/exe")).symLinkTarget();

@@ -1,3 +1,4 @@
+#include "gui_backend.h"
 #include "main_window.h"
 #include "snapshot_dump.h"
 
@@ -57,6 +58,7 @@ int main(int argc, char* argv[])
         return EXIT_SUCCESS;
     }
 
+    memonitor::prepareGuiBackend(argc, argv);
     QApplication app(argc, argv);
     setApplicationMetadata();
     app.setApplicationDisplayName(QStringLiteral("MemMonitor"));
