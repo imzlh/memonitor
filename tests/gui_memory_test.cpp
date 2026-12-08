@@ -21,7 +21,8 @@ bool waitForStableOverview(QScrollArea* scroll, Predicate ready)
     QList<QRect> previousGeometry;
     QElapsedTimer stableDuration;
     stableDuration.start();
-    return QTest::qWaitFor([scroll, &ready, &previousGeometry, &stableDuration]() {
+    int geometryChanges = 0;
+    const bool settled = QTest::qWaitFor([scroll, &ready, &previousGeometry, &stableDuration, &geometryChanges]() {
         bool labelsFit = true;
         QList<QRect> geometry{scroll->viewport()->geometry(), scroll->widget()->geometry(),
                               QRect(0, 0, scroll->verticalScrollBar()->maximum(),
@@ -47,12 +48,48 @@ bool waitForStableOverview(QScrollArea* scroll, Predicate ready)
             }
         }
         if (geometry != previousGeometry || !ready() || !labelsFit) {
+            geometryChanges += geometry != previousGeometry ? 1 : 0;
             previousGeometry = geometry;
             stableDuration.restart();
             return false;
         }
         return stableDuration.elapsed() >= 150;
     }, 1500);
+    if (!settled) {
+        QStringList failures;
+        for (const auto* label : scroll->widget()->findChildren<QLabel*>()) {
+            if (!label->isVisible() || label->text().isEmpty()) {
+                continue;
+            }
+            const int requiredHeight = label->wordWrap()
+                ? label->heightForWidth(label->width()) : label->sizeHint().height();
+            if (label->height() < requiredHeight) {
+                failures.append(QStringLiteral("%1: height %2 < %3 at width %4")
+                                    .arg(label->text()).arg(label->height()).arg(requiredHeight).arg(label->width()));
+            }
+            for (const QWidget* ancestor = label->parentWidget(); ancestor != nullptr;
+                 ancestor = ancestor->parentWidget()) {
+                const QRect bounds(label->mapTo(ancestor, QPoint()), label->size());
+                if (!ancestor->rect().contains(bounds)) {
+                    failures.append(QStringLiteral("%1: bounds %2,%3 %4x%5 exceed %6 %7x%8")
+                                        .arg(label->text()).arg(bounds.x()).arg(bounds.y())
+                                        .arg(bounds.width()).arg(bounds.height())
+                                        .arg(ancestor->objectName().isEmpty()
+                                                 ? QString::fromLatin1(ancestor->metaObject()->className())
+                                                 : ancestor->objectName())
+                                        .arg(ancestor->width()).arg(ancestor->height()));
+                    break;
+                }
+                if (ancestor == scroll->widget()) {
+                    break;
+                }
+            }
+        }
+        qWarning().noquote() << QStringLiteral("Overview layout failed: ready=%1 changes=%2 stable=%3ms; %4")
+                                   .arg(ready()).arg(geometryChanges).arg(stableDuration.elapsed())
+                                   .arg(failures.join(QStringLiteral("; ")));
+    }
+    return settled;
 }
 
 }
