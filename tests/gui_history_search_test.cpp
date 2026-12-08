@@ -1847,7 +1847,9 @@ void GuiSmokeTest::searchEmptyStateAndKeyboardNavigation()
     window.activateWindow();
     auto snapshot = syntheticSnapshot(2);
     const QVector<memonitor::ProcessMemory> searchableProcesses = snapshot.processes;
-    snapshot.processes[0].uid = 0;
+    const std::uint64_t currentUid = static_cast<std::uint64_t>(::getuid());
+    snapshot.processes[0].uid = currentUid == std::numeric_limits<std::uint64_t>::max()
+        ? 0 : currentUid + 1;
     snapshot.processes[1].name = QStringLiteral("fixture-search-target");
     snapshot.processes[1].userName = QStringLiteral("fixture-search-user");
     snapshot.processes[1].executable = QStringLiteral("/opt/fixture-search-executable/bin/tool");

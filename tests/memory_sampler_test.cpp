@@ -1524,6 +1524,7 @@ void MemorySamplerTest::commandLineInformationWorksWithoutDisplay()
         QSKIP("memonitor executable was not built alongside the tests");
     }
     auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert(QStringLiteral("LC_ALL"), QStringLiteral("C.UTF-8"));
     environment.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("memonitor-invalid-platform"));
     environment.remove(QStringLiteral("DISPLAY"));
     environment.remove(QStringLiteral("WAYLAND_DISPLAY"));
