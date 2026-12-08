@@ -1313,6 +1313,7 @@ QWidget* makeMetric(const QString& title, QLabel*& value, QLabel*& detail, bool 
 
     auto* heading = new QFormLayout;
     heading->setContentsMargins(0, 0, 0, 0);
+    heading->setHorizontalSpacing(0);
     heading->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     heading->setRowWrapPolicy(QFormLayout::WrapLongRows);
     heading->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
