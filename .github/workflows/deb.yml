@@ -92,6 +92,7 @@ jobs:
       - name: Build and package
         shell: bash
         run: |
+          status=0
           docker run --rm --platform "${{ matrix.platform }}" \
             --volume "${GITHUB_WORKSPACE}:/work" --workdir /work \
             --env DEBIAN_FRONTEND=noninteractive \
@@ -104,7 +105,16 @@ jobs:
                 dpkg-dev file dbus-daemon desktop-file-utils
               desktop-file-validate packaging/memonitor.desktop
               bash packaging/build-deb.sh
-            '
+            ' || status=$?
+          if [[ "$status" -ne 0 ]]; then
+            failed_tests=build-deb/Testing/Temporary/LastTestsFailed.log
+            if [[ -f "$failed_tests" ]]; then
+              while IFS= read -r failed_test; do
+                printf '::error title=CTest failure::%s\n' "$failed_test"
+              done < "$failed_tests"
+            fi
+            exit "$status"
+          fi
 
       - name: Verify installation in a clean container
         shell: bash
