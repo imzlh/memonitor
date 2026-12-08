@@ -1323,6 +1323,7 @@ QWidget* makeMetric(const QString& title, QLabel*& value, QLabel*& detail, bool 
     titleLabel->setFont(titleFont);
     value = new QLabel(QStringLiteral("--"));
     value->setAccessibleName(QStringLiteral("%1：--").arg(title));
+    value->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Preferred);
     QFont valueFont = value->font();
     valueFont.setWeight(QFont::DemiBold);
     value->setFont(valueFont);
