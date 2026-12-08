@@ -113,6 +113,26 @@ jobs:
                 printf '::error title=CTest failure::%s\n' "$failed_test"
               done < "$failed_tests"
             fi
+            python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          failed_tests = Path("build-deb/Testing/Temporary/LastTestsFailed.log")
+          test_log = Path("build-deb/Testing/Temporary/LastTest.log")
+          if failed_tests.is_file() and test_log.is_file():
+              log_text = test_log.read_text(errors="replace")
+              for failed_test in failed_tests.read_text().splitlines():
+                  test_name = failed_test.split(":", 1)[-1].split(" ", 1)[0]
+                  match = re.search(rf"(?m)^\d+/\d+ Testing: {re.escape(test_name)}$", log_text)
+                  if not match:
+                      continue
+                  next_test = re.search(r"(?m)^\d+/\d+ Testing: ", log_text[match.end():])
+                  section = log_text[match.start():match.end() + next_test.start()] if next_test else log_text[match.start():]
+                  output = section.partition("Output:\n")[2].partition("<end of output>")[0]
+                  message = " | ".join(output.splitlines())[:4000]
+                  message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  print(f"::error title=CTest output [{test_name}]::{message}")
+          PY
             exit "$status"
           fi
 
