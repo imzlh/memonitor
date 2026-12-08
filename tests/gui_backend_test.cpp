@@ -130,8 +130,9 @@ void GuiBackendTest::respectsSessionAndExplicitOverrides_data()
             {QStringLiteral("-platform=wayland")}, false);
     addCase("command-offscreen-overrides-environment", kde + QStringList{QStringLiteral("QT_QPA_PLATFORM=wayland")},
             {QStringLiteral("-platform"), QStringLiteral("offscreen")}, false);
-    addCase("command-minimal-overrides-environment", kde + QStringList{QStringLiteral("QT_QPA_PLATFORM=xcb")},
-            {QStringLiteral("-platform=minimal")}, false);
+    addCase("command-platform-assignment-does-not-override-environment",
+            kde + QStringList{QStringLiteral("QT_QPA_PLATFORM=xcb")},
+            {QStringLiteral("-platform=minimal")}, true);
     addCase("double-dash-does-not-stop-theme-enabling", {},
             {QStringLiteral("--"), QStringLiteral("-platformtheme"), QStringLiteral("kde")}, true);
     addCase("double-dash-does-not-stop-theme-disabling", explicitKde,

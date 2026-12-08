@@ -129,7 +129,22 @@ jobs:
                   next_test = re.search(r"(?m)^\d+/\d+ Testing: ", log_text[match.end():])
                   section = log_text[match.start():match.end() + next_test.start()] if next_test else log_text[match.start():]
                   output = section.partition("Output:\n")[2].partition("<end of output>")[0]
-                  message = " | ".join(output.splitlines())[:4000]
+                  output_lines = output.splitlines()
+                  failure_markers = ("FAIL!", "QFATAL", "fatal error", "Segmentation fault", "ASSERT failure")
+                  failure_indices = [
+                      index for index, line in enumerate(output_lines)
+                      if any(marker in line for marker in failure_markers)
+                  ]
+                  if failure_indices:
+                      relevant_indices = {
+                          index
+                          for failure_index in failure_indices
+                          for index in range(max(0, failure_index - 2), min(len(output_lines), failure_index + 7))
+                      }
+                      relevant_lines = [output_lines[index] for index in sorted(relevant_indices)]
+                  else:
+                      relevant_lines = section.splitlines()[-40:]
+                  message = " | ".join(relevant_lines)[-4000:]
                   message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
                   print(f"::error title=CTest output [{test_name}]::{message}")
           PY
