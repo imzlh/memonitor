@@ -666,14 +666,15 @@ private:
 
 class OverviewHeadingLayout final : public QBoxLayout {
 public:
-    OverviewHeadingLayout(QLabel* title, QWidget* action, QWidget* parent)
+    OverviewHeadingLayout(QLabel* title, QWidget* action, QWidget* parent,
+                          Qt::Alignment actionAlignment = Qt::AlignLeft)
         : QBoxLayout(QBoxLayout::LeftToRight, parent)
         , title_(title)
         , action_(action)
     {
         setContentsMargins(0, 0, 0, 0);
         addWidget(title_, 1, Qt::AlignVCenter);
-        addWidget(action_, 0, Qt::AlignLeft | Qt::AlignVCenter);
+        addWidget(action_, 0, actionAlignment | Qt::AlignVCenter);
     }
 
     QSize sizeHint() const override
@@ -697,17 +698,20 @@ public:
 
     int heightForWidth(int availableWidth) const override
     {
+        const bool stacked = availableWidth < rowWidth();
+        const int actionWidth = action_->isHidden() ? 0
+            : std::min(std::max(1, availableWidth), action_->sizeHint().width());
+        const int titleWidth = stacked || action_->isHidden() ? availableWidth
+            : availableWidth - actionWidth - spacing();
         const int titleHeight = title_->hasHeightForWidth()
-            ? std::max(title_->minimumSizeHint().height(), title_->heightForWidth(std::max(1, availableWidth)))
+            ? std::max(title_->minimumSizeHint().height(), title_->heightForWidth(std::max(1, titleWidth)))
             : title_->sizeHint().height();
         if (action_->isHidden()) {
             return titleHeight;
         }
-        const int actionWidth = std::min(std::max(1, availableWidth), action_->sizeHint().width());
         const int actionHeight = action_->hasHeightForWidth()
             ? action_->heightForWidth(actionWidth) : action_->sizeHint().height();
-        return availableWidth < rowWidth() ? titleHeight + spacing() + actionHeight
-                                          : std::max(titleHeight, actionHeight);
+        return stacked ? titleHeight + spacing() + actionHeight : std::max(titleHeight, actionHeight);
     }
 
     int minimumHeightForWidth(int availableWidth) const override
@@ -1311,12 +1315,6 @@ QWidget* makeMetric(const QString& title, QLabel*& value, QLabel*& detail, bool 
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(4);
 
-    auto* heading = new QFormLayout;
-    heading->setContentsMargins(0, 0, 0, 0);
-    heading->setHorizontalSpacing(0);
-    heading->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-    heading->setRowWrapPolicy(QFormLayout::WrapLongRows);
-    heading->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     auto* titleLabel = new QLabel(title);
     titleLabel->setWordWrap(true);
     QFont titleFont = titleLabel->font();
@@ -1339,6 +1337,7 @@ QWidget* makeMetric(const QString& title, QLabel*& value, QLabel*& detail, bool 
     detail->setTextInteractionFlags(Qt::TextSelectableByMouse);
     detail->setForegroundRole(QPalette::PlaceholderText);
 
+    QWidget* headingValue = value;
     if (inlineDetail) {
         auto* readingsWidget = new QWidget(widget);
         readingsWidget->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
@@ -1349,10 +1348,10 @@ QWidget* makeMetric(const QString& title, QLabel*& value, QLabel*& detail, bool 
         readings->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
         readings->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
         readings->addRow(value, detail);
-        heading->addRow(titleLabel, readingsWidget);
-    } else {
-        heading->addRow(titleLabel, value);
+        headingValue = readingsWidget;
     }
+    auto* heading = new OverviewHeadingLayout(titleLabel, headingValue, nullptr, Qt::AlignRight);
+    heading->setSpacing(6);
     layout->addLayout(heading);
     if (!inlineDetail) {
         layout->addWidget(detail);
